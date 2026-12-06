@@ -1,0 +1,457 @@
+mod config;
+mod hub;
+mod rpc;
+mod server;
+mod service;
+mod sessions;
+mod tailscale;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
+use tracing::{info, warn};
+
+use crate::config::DaemonConfig;
+use crate::hub::Hub;
+use pi_mesh_proto::PairingPayload;
+
+#[derive(Parser)]
+#[command(
+    name = "pi-mesh-daemon",
+    version,
+    about = "Always-on Tailscale daemon for pi--mesh"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// One-shot onboarding: create config, install the boot service, check Tailscale, print a pairing QR
+    Setup {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Run the daemon (binds strictly to 127.0.0.1 and configures private Tailscale Serve)
+    Serve {
+        #[arg(long)]
+        port: Option<u16>,
+        /// Skip automatic Tailscale Serve setup (loopback only)
+        #[arg(long)]
+        no_tailscale: bool,
+    },
+    /// Generate a one-time QR code and pairing link for the running daemon
+    Pair {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// List paired devices
+    Devices,
+    /// Revoke a paired device by ID
+    Revoke { device_id: String },
+    /// Link this daemon to another machine (machine-to-machine pairing)
+    Link {
+        /// Target URL (e.g. https://host.tailnet.ts.net) or pimesh://pair?... link
+        url_or_pimesh_link: String,
+        /// Pairing code, when not embedded in the link
+        #[arg(long)]
+        code: Option<String>,
+    },
+    /// List machine-to-machine linked peers
+    Peers,
+    /// Install and start pi-mesh-daemon as a user boot service
+    InstallService {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop and remove the user boot service
+    UninstallService,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "pi_mesh_daemon=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Setup { port } => run_setup(port).await,
+        Commands::Serve { port, no_tailscale } => run_serve(port, no_tailscale).await,
+        Commands::Pair { port } => run_pair(port).await,
+        Commands::Devices => run_devices(),
+        Commands::Revoke { device_id } => run_revoke(&device_id),
+        Commands::Link {
+            url_or_pimesh_link,
+            code,
+        } => run_link(&url_or_pimesh_link, code.as_deref()).await,
+        Commands::Peers => run_peers().await,
+        Commands::InstallService { port } => {
+            let cfg = DaemonConfig::load_or_create(port)?;
+            service::install_service(cfg.port)
+        }
+        Commands::UninstallService => service::uninstall_service(),
+    }
+}
+
+/// Guided first run: config, boot service, Tailscale check, then the pairing QR and link.
+async fn run_setup(port: Option<u16>) -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(port)?;
+    println!("\n=== pi--mesh setup ({}) ===\n", cfg.hostname);
+    println!("Config: {}", config::config_path().display());
+
+    service::install_service(cfg.port).context("could not install the user boot service")?;
+
+    // Give the boot service a moment to bind loopback and configure Tailscale Serve.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    let mut serve_url: Option<String> = None;
+    match tailscale::serve_status(cfg.port) {
+        tailscale::ServeStatus::Active(url) => {
+            println!("Tailscale Serve: active (tailnet only) at {url}");
+            serve_url = Some(url);
+        }
+        tailscale::ServeStatus::NeedsOperator(detail) => {
+            println!(
+                "Tailscale Serve: this user cannot manage Serve yet, so private HTTPS is off."
+            );
+            if cfg!(target_os = "linux") {
+                println!("Run this once, then run `pi-mesh-daemon setup` again:");
+                println!("  sudo tailscale set --operator=$USER");
+            } else {
+                println!("Run this once, then run `pi-mesh-daemon setup` again:");
+                println!("  sudo tailscale set --operator=$(whoami)");
+            }
+            if !detail.is_empty() {
+                println!("Detail: {detail}");
+            }
+        }
+        tailscale::ServeStatus::NotConfigured => {
+            println!(
+                "Tailscale Serve: not forwarding 127.0.0.1:{} yet. The daemon retries on every start; check with `tailscale serve status`.",
+                cfg.port
+            );
+        }
+        tailscale::ServeStatus::NotInstalled => {
+            println!(
+                "Tailscale Serve: `tailscale` was not found. Install Tailscale (https://tailscale.com/download) to reach this machine from other devices."
+            );
+        }
+    }
+
+    // Poll loopback until the service answers, then print the pairing QR and link.
+    let mut resp = None;
+    for _ in 0..20 {
+        if let Ok(json) = local_post_pair_code(cfg.port, &cfg.local_agent_token).await {
+            resp = Some(json);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let Some(resp) = resp else {
+        anyhow::bail!(
+            "pi-mesh-daemon did not answer on 127.0.0.1:{} after 10 seconds. Run `pi-mesh-daemon serve` in a terminal to see the error.",
+            cfg.port
+        );
+    };
+
+    let code = resp
+        .get("code")
+        .and_then(|v| v.as_str())
+        .context("daemon did not return a pairing code")?
+        .to_string();
+    let hostname = resp
+        .get("hostname")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&cfg.hostname)
+        .to_string();
+    let connect_url = serve_url
+        .or_else(|| {
+            resp.get("tailscaleUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", cfg.port));
+
+    print_pairing(&hostname, &connect_url, &code);
+    println!("Next: open the pi--mesh app, tap Pair Machine and paste the link above.");
+    println!("In Pi, run `/mesh` any time for a fresh pairing code.");
+    Ok(())
+}
+
+async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(port)?;
+    let bind_port = cfg.port;
+
+    let ts_url = if no_tailscale || !cfg.use_tailscale_serve {
+        None
+    } else {
+        match tailscale::ensure_tailscale_serve(bind_port) {
+            Ok(url) => url,
+            Err(e) => {
+                warn!("Tailscale Serve setup skipped: {e}");
+                None
+            }
+        }
+    };
+
+    let hub = Hub::new(cfg, ts_url.clone());
+    let router = server::build_router(hub);
+
+    // Strictly bind to loopback so nothing is ever exposed on LAN.
+    let addr = SocketAddr::from(([127, 0, 0, 1], bind_port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind loopback {addr}"))?;
+
+    info!("pi-mesh-daemon listening on http://{addr} (loopback only)");
+    if let Some(ref url) = ts_url {
+        info!("Tailscale HTTPS active (tailnet only): {url}");
+    } else {
+        info!("Tailscale Serve not active; local loopback only");
+    }
+
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+async fn run_pair(port: Option<u16>) -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(port)?;
+    let p = cfg.port;
+    let url = format!("http://127.0.0.1:{p}/api/local/pair-code");
+
+    // Minimal HTTP POST over TCP without pulling reqwest into daemon.
+    let resp = local_post_pair_code(p, &cfg.local_agent_token)
+        .await
+        .with_context(|| {
+            format!(
+                "could not reach running pi-mesh-daemon at {url}. Start it first with `pi-mesh-daemon serve`"
+            )
+        })?;
+
+    let code = resp
+        .get("code")
+        .and_then(|v| v.as_str())
+        .context("missing code in daemon response")?
+        .to_string();
+    let hostname = resp
+        .get("hostname")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&cfg.hostname)
+        .to_string();
+    let connect_url = resp
+        .get("tailscaleUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{p}"));
+
+    print_pairing(&hostname, &connect_url, &code);
+    Ok(())
+}
+
+/// Render the pairing QR code plus the copy-paste details every client needs.
+fn print_pairing(hostname: &str, connect_url: &str, code: &str) {
+    let payload = PairingPayload {
+        url: connect_url.to_string(),
+        code: code.to_string(),
+        hostname: hostname.to_string(),
+    };
+    let link = format!("pimesh://pair?url={connect_url}&code={code}&host={hostname}");
+
+    println!("\n=== pi--mesh pairing ({hostname}) ===\n");
+    if let Ok(payload_json) = serde_json::to_string(&payload) {
+        if let Some(rendered) = crate::server::render_pair_qr(&payload_json) {
+            println!("{rendered}\n");
+        }
+    }
+    println!("URL:  {connect_url}");
+    println!("Code: {code}  (expires in 10 minutes)");
+    println!("Link: {link}\n");
+}
+
+async fn local_post_pair_code(port: u16, token: &str) -> Result<serde_json::Value> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    let req = format!(
+        "POST /api/local/pair-code HTTP/1.1\r\n\
+Host: 127.0.0.1:{port}\r\n\
+Authorization: Bearer {token}\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let raw = String::from_utf8_lossy(&buf);
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .context("malformed HTTP response from local daemon")?;
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+/// Accept either a full pimesh://pair?... link or a plain daemon URL plus an
+/// explicit --code.
+fn parse_pair_target(input: &str, code: Option<&str>) -> Result<(String, String)> {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("pimesh://") {
+        let query = rest.split_once('?').map(|(_, q)| q).unwrap_or("");
+        let mut url: Option<String> = None;
+        let mut link_code: Option<String> = None;
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let value = percent_decode(value);
+            match key {
+                "url" => url = Some(value),
+                "code" => link_code = Some(value),
+                _ => {}
+            }
+        }
+        let url = url.context("pairing link is missing its url")?;
+        let code = link_code
+            .or_else(|| code.map(str::to_string))
+            .context("pairing link is missing its code (pass --code)")?;
+        return Ok((url.trim_end_matches('/').to_string(), code));
+    }
+
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        anyhow::bail!("expected an https:// URL or a pimesh://pair?... link, got {trimmed}");
+    }
+    let code = code
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .context("a pairing code is required (pass --code)")?;
+    Ok((trimmed.trim_end_matches('/').to_string(), code.to_string()))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+async fn run_link(input: &str, code: Option<&str>) -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(None)?;
+    let (url, code) = parse_pair_target(input, code)?;
+    let endpoint = format!("http://127.0.0.1:{}/api/peers/link", cfg.port);
+
+    let resp = reqwest::Client::new()
+        .post(&endpoint)
+        .bearer_auth(&cfg.local_agent_token)
+        .json(&serde_json::json!({ "url": url, "code": code }))
+        .send()
+        .await
+        .with_context(|| {
+            format!(
+                "could not reach running pi-mesh-daemon at {endpoint}. Start it first with: pi-mesh-daemon serve"
+            )
+        })?;
+
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        anyhow::bail!("pairing failed ({status}): {detail}");
+    }
+
+    let peer = body.get("peer").cloned().unwrap_or_default();
+    let hostname = peer
+        .get("hostname")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&url);
+    let machine_id = peer
+        .get("machineId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    println!("Linked with {hostname} ({machine_id}) at {url}");
+    Ok(())
+}
+
+async fn run_peers() -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(None)?;
+    let endpoint = format!("http://127.0.0.1:{}/api/peers", cfg.port);
+
+    let remote = reqwest::Client::new()
+        .get(&endpoint)
+        .bearer_auth(&cfg.local_agent_token)
+        .send()
+        .await
+        .ok()
+        .filter(|r| r.status().is_success());
+
+    let peers: Vec<pi_mesh_proto::LinkedPeer> = match remote {
+        Some(resp) => {
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            serde_json::from_value(body.get("peers").cloned().unwrap_or_default())
+                .unwrap_or_default()
+        }
+        None => cfg.linked_peers.iter().map(|p| p.public()).collect(),
+    };
+
+    if peers.is_empty() {
+        println!("No linked peers.");
+        return Ok(());
+    }
+    for p in peers {
+        println!(
+            "{}  {}  {}  {}  (linked {})",
+            p.machine_id, p.hostname, p.url, p.os, p.linked_at
+        );
+    }
+    Ok(())
+}
+
+fn run_devices() -> Result<()> {
+    let cfg = DaemonConfig::load_or_create(None)?;
+    if cfg.paired_devices.is_empty() {
+        println!("No paired devices.");
+        return Ok(());
+    }
+    for d in &cfg.paired_devices {
+        println!(
+            "{}  {}  (paired {})",
+            d.device_id, d.device_name, d.created_at
+        );
+    }
+    Ok(())
+}
+
+fn run_revoke(device_id: &str) -> Result<()> {
+    let mut cfg = DaemonConfig::load_or_create(None)?;
+    if cfg.revoke_device(device_id)? {
+        println!("Revoked device {device_id}");
+    } else {
+        println!("Device {device_id} not found");
+    }
+    Ok(())
+}

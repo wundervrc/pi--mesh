@@ -1,0 +1,28 @@
+{
+  "name": "pi-mesh-bridge",
+  "version": "0.1.0",
+  "description": "Auto-registers live interactive Pi terminal sessions with pi-mesh-daemon over loopback",
+  "license": "MIT",
+  "author": "wundervrc",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wundervrc/pi--mesh.git",
+    "directory": "extension"
+  },
+  "homepage": "https://github.com/wundervrc/pi--mesh#readme",
+  "keywords": [
+    "pi-package",
+    "pi-extension"
+  ],
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  }
+}

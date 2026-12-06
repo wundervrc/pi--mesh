@@ -1,0 +1,542 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:pi_mesh_app/main.dart';
+import 'package:pi_mesh_app/mesh_controller.dart';
+import 'package:pi_mesh_app/models.dart';
+import 'package:pi_mesh_app/widgets/qr_scanner_page.dart';
+import 'package:pi_mesh_app/widgets/session_pane.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+SessionSummary _savedSession(String title, {int messageCount = 3}) {
+  return SessionSummary(
+    machineId: 'machine-1',
+    machineHostname: 'workstation',
+    id: 'session-$title',
+    name: title,
+    cwd: '/home/me/$title',
+    source: SessionSource.saved,
+    status: SessionStatus.stopped,
+    messageCount: messageCount,
+    updatedAt: '2026-01-01T00:00:00Z',
+  );
+}
+
+Map<String, dynamic> _sessionJson({
+  required String id,
+  required String name,
+  int messageCount = 4,
+  String source = 'saved',
+  String status = 'stopped',
+  String? sessionFile,
+  String? cwd,
+  String? lastPreview,
+}) {
+  return <String, dynamic>{
+    'id': id,
+    'name': name,
+    'cwd': cwd ?? '/home/me/$name',
+    'source': source,
+    'status': status,
+    'messageCount': messageCount,
+    'updatedAt': '2026-01-01T00:00:00Z',
+    'sessionFile': sessionFile,
+    'lastPreview': lastPreview,
+  };
+}
+
+/// A transcript of [count] alternating user/assistant text messages.
+List<Map<String, dynamic>> _chatMessages(int count) => [
+  for (var i = 1; i <= count; i++)
+    <String, dynamic>{
+      'role': i.isOdd ? 'user' : 'assistant',
+      'content': [
+        {'type': 'text', 'text': 'Message $i'},
+      ],
+    },
+];
+
+void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+  });
+
+  testWidgets('first run shows the pairing onboarding in the wide layout', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const PiMeshApp());
+    await tester.pumpAndSettle();
+
+    expect(find.text('pi--mesh'), findsWidgets);
+    expect(find.text('MACHINES'), findsOneWidget);
+    expect(find.text('ACTIVE SESSIONS'), findsOneWidget);
+    expect(find.text('SAVED SESSIONS'), findsOneWidget);
+    expect(find.text('Pair Machine'), findsOneWidget);
+
+    // Onboarding card with the three quick-start steps.
+    expect(find.text('Welcome to pi--mesh'), findsOneWidget);
+    expect(find.text('Run pi-mesh-daemon setup'), findsOneWidget);
+    expect(find.text('Scan or paste the pairing link'), findsOneWidget);
+    expect(find.text('Start or resume any Pi chat'), findsOneWidget);
+    expect(find.text('Pair Your First Machine'), findsOneWidget);
+
+    await tester.tap(find.text('Pair Your First Machine'));
+    await tester.pumpAndSettle();
+    expect(find.text('Pair a Machine'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Pair a Machine'), findsNothing);
+  });
+
+  testWidgets('PiMeshApp switches between compact bottom tabs', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const PiMeshApp());
+    await tester.pumpAndSettle();
+
+    expect(find.byType(BottomNavigationBar), findsOneWidget);
+    expect(find.text('Live Wall'), findsOneWidget);
+    expect(find.text('Chats'), findsOneWidget);
+    expect(find.text('Machines'), findsOneWidget);
+    expect(find.text('Pair Your First Machine'), findsOneWidget);
+
+    await tester.tap(find.text('Machines'));
+    await tester.pumpAndSettle();
+
+    final navigation = tester.widget<BottomNavigationBar>(
+      find.byType(BottomNavigationBar),
+    );
+    expect(navigation.currentIndex, 2);
+    expect(find.text('PAIRED MACHINES'), findsOneWidget);
+    expect(find.text('Link Machines'), findsOneWidget);
+  });
+
+  testWidgets('pair dialog hides the QR scanner on desktop platforms', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(const PiMeshApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Pair Your First Machine'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Pair a Machine'), findsOneWidget);
+    // No camera implementation exists on Linux, macOS or Windows.
+    expect(find.text('Scan QR Code'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('pairing QR payloads decode JSON, links and bare URLs', () {
+    final payload = parsePairQrPayload(
+      '{"url":"https://web.tailnet.ts.net","code":"ABC-123",'
+      '"hostname":"workstation"}',
+    );
+    expect(payload.url, 'https://web.tailnet.ts.net');
+    expect(payload.code, 'ABC-123');
+    expect(payload.hostname, 'workstation');
+    expect(payload.link, isNull);
+    expect(payload.isComplete, isTrue);
+
+    final link = parsePairQrPayload(
+      'pimesh://pair?url=https%3A%2F%2Fbox.tailnet.ts.net&code=XYZ-9',
+    );
+    expect(link.link, startsWith('pimesh://pair?'));
+    expect(link.url, 'https://box.tailnet.ts.net');
+    expect(link.code, 'XYZ-9');
+    expect(link.isComplete, isTrue);
+
+    final bare = parsePairQrPayload('  https://solo.tailnet.ts.net  ');
+    expect(bare.url, 'https://solo.tailnet.ts.net');
+    expect(bare.code, isNull);
+    expect(bare.isComplete, isFalse);
+
+    final junk = parsePairQrPayload('hello world');
+    expect(junk.url, isNull);
+    expect(junk.isComplete, isFalse);
+    expect(parsePairQrPayload('   '), isA<PairQrPayload>());
+  });
+
+  test(
+    'saved-session filter hides subagent and empty transcripts by default',
+    () {
+      final subagent = _savedSession('subagent-2026-01-01', messageCount: 9);
+      final empty = _savedSession('scratch', messageCount: 0);
+      final normal = _savedSession('feature-work', messageCount: 12);
+
+      expect(MeshController.isSubagentSession(subagent), isTrue);
+      expect(MeshController.isSubagentSession(normal), isFalse);
+      expect(
+        MeshController.isSubagentSession(_savedSession('Subagent-Fix')),
+        isTrue,
+      );
+      expect(MeshController.isLowSignalSavedSession(subagent), isTrue);
+      expect(MeshController.isLowSignalSavedSession(empty), isTrue);
+      expect(MeshController.isLowSignalSavedSession(normal), isFalse);
+
+      final controller = MeshController();
+      addTearDown(controller.dispose);
+      expect(controller.showSubagentSessions, isFalse);
+      controller.toggleSavedSessionFilter();
+      expect(controller.showSubagentSessions, isTrue);
+      controller.setShowSubagentSessions(false);
+      expect(controller.showSubagentSessions, isFalse);
+    },
+  );
+
+  testWidgets('saved sessions hide subagents until the chip is tapped', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 's1', name: 'feature-work', messageCount: 12),
+      _sessionJson(id: 's2', name: 'docs-pass', messageCount: 4),
+      _sessionJson(id: 's3', name: 'subagent-abc', messageCount: 6),
+      _sessionJson(id: 's4', name: 'empty-run', messageCount: 0),
+    ]);
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(find.text('feature-work'), findsOneWidget);
+    expect(find.text('docs-pass'), findsOneWidget);
+    expect(find.text('subagent-abc'), findsNothing);
+    expect(find.text('empty-run'), findsNothing);
+    expect(find.text('Subagents (2)'), findsOneWidget);
+
+    await tester.tap(find.text('Subagents (2)'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('subagent-abc'), findsOneWidget);
+    expect(find.text('empty-run'), findsOneWidget);
+    expect(controller.showSubagentSessions, isTrue);
+  });
+
+  testWidgets('chat header keeps its actions as one compact icon row', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(
+        id: 'live-1',
+        name: 'refactor',
+        messageCount: 3,
+        source: 'rpc',
+        status: 'working',
+        sessionFile: '/tmp/live-1.jsonl',
+      ),
+    ]);
+    controller.openSessionPane('machine-1', 'live-1');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.text('refactor'), findsWidgets);
+    expect(find.byTooltip('Copy Terminal Resume Command'), findsOneWidget);
+    expect(find.byTooltip('Abort'), findsOneWidget);
+    expect(find.byTooltip('Stop RPC'), findsOneWidget);
+    expect(find.byTooltip('Close Pane'), findsOneWidget);
+  });
+  test('session titles fall back through name, folder and preview', () {
+    SessionSummary build({
+      String? name,
+      String cwd = '/home/me/project',
+      String? lastPreview,
+    }) => SessionSummary(
+      machineId: 'machine-1',
+      machineHostname: 'workstation',
+      id: 's-$cwd-$name',
+      name: name,
+      cwd: cwd,
+      source: SessionSource.saved,
+      status: SessionStatus.stopped,
+      messageCount: 2,
+      lastPreview: lastPreview,
+      updatedAt: '2026-01-01T00:00:00Z',
+    );
+
+    // An explicit Pi name always wins, even over a folder basename.
+    expect(
+      build(name: 'refactor', cwd: '/home/me/other').displayTitle,
+      'refactor',
+    );
+    expect(build(name: '  ').displayTitle, 'project');
+    expect(build(name: 'x', cwd: '/home/me/other').hasExplicitName, isTrue);
+
+    // Path-less sessions never render a bare `.`.
+    expect(build(name: null, cwd: '.').displayTitle, isNot('.'));
+    expect(build(name: null, cwd: '').displayTitle, 'Untitled session');
+    expect(
+      build(cwd: '.', lastPreview: '  hello   there ').displayTitle,
+      'hello there',
+    );
+
+    // Windows paths and trailing separators still resolve to a basename.
+    expect(
+      build(name: null, cwd: r'C:\Users\me\pi--mesh\').displayTitle,
+      'pi--mesh',
+    );
+
+    // Previews are collapsed to a clean one-line subtitle.
+    expect(
+      build(lastPreview: ' line one\n\n line   two ').subtitle,
+      'line one line two',
+    );
+    expect(build(lastPreview: '   ').subtitle, isNull);
+    expect(build().subtitle, isNull);
+  });
+
+  testWidgets(
+    'compact chats tab uses one 40px header row and a slim switcher strip',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final controller = MeshController();
+      addTearDown(controller.dispose);
+      controller.debugSeedSessions('machine-1', 'workstation', [
+        _sessionJson(
+          id: 'saved-1',
+          name: 'refactor',
+          sessionFile: '/tmp/saved-1.jsonl',
+        ),
+      ]);
+      controller.openSessionPane('machine-1', 'saved-1');
+
+      await tester.pumpWidget(PiMeshApp(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Chats'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+
+      // The pane header is a single ~40px row.
+      final header = find.byKey(const ValueKey('session-pane-header'));
+      expect(header, findsOneWidget);
+      expect(tester.getSize(header).height, lessThanOrEqualTo(42));
+      expect(
+        find.descendant(of: header, matching: find.text('refactor')),
+        findsOneWidget,
+      );
+      // The working directory is no longer a second header line.
+      expect(find.text('/home/me/refactor'), findsNothing);
+      // Header actions stay available as tooltip-only icons.
+      expect(find.byTooltip('Copy Terminal Resume Command'), findsOneWidget);
+      expect(find.byTooltip('Abort'), findsOneWidget);
+      expect(find.byTooltip('Stop RPC'), findsOneWidget);
+      expect(find.byTooltip('Close Pane'), findsOneWidget);
+
+      // The amber resume banner is gone; the composer hint carries it.
+      expect(
+        find.text('Sending will resume this Pi session remotely.'),
+        findsNothing,
+      );
+      expect(find.text('Resume with a prompt...'), findsOneWidget);
+
+      // Chat switcher strip stays available but slim.
+      final strip = find.byKey(const ValueKey('chat-switcher-strip'));
+      expect(strip, findsOneWidget);
+      expect(tester.getSize(strip).height, 38);
+    },
+  );
+
+  testWidgets('switcher strip swaps the open chat in one tap', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 's1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 's2', name: 'beta', source: 'rpc', status: 'idle'),
+    ]);
+    controller.openSessionPane('machine-1', 's1');
+    controller.openSessionPane('machine-1', 's2');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    final header = find.byKey(const ValueKey('session-pane-header'));
+    expect(
+      find.descendant(of: header, matching: find.text('beta')),
+      findsOneWidget,
+    );
+
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('chat-switcher-strip')),
+        matching: find.text('alpha'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.descendant(of: header, matching: find.text('alpha')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('chat opens at the newest message and keeps up with new ones', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(
+        id: 'live-1',
+        name: 'refactor',
+        messageCount: 40,
+        source: 'rpc',
+        status: 'working',
+        sessionFile: '/tmp/live-1.jsonl',
+      ),
+    ]);
+    controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(40));
+    controller.openSessionPane('machine-1', 'live-1');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    // Opening the pane lands straight on the newest message.
+    expect(find.text('Message 40'), findsOneWidget);
+    expect(find.text('Message 1'), findsNothing);
+    expect(find.byKey(const ValueKey('jump-to-bottom')), findsNothing);
+
+    // A streaming / arriving message keeps the pinned view at the bottom.
+    controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(41));
+    await tester.pumpAndSettle();
+    expect(find.text('Message 41'), findsOneWidget);
+    expect(find.byKey(const ValueKey('jump-to-bottom')), findsNothing);
+  });
+
+  testWidgets(
+    'scrolling up pauses auto-scroll and shows the jump-to-bottom button',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final controller = MeshController();
+      addTearDown(controller.dispose);
+      controller.debugSeedSessions('machine-1', 'workstation', [
+        _sessionJson(
+          id: 'live-1',
+          name: 'refactor',
+          messageCount: 40,
+          source: 'rpc',
+          status: 'working',
+        ),
+      ]);
+      controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(40));
+      controller.openSessionPane('machine-1', 'live-1');
+
+      await tester.pumpWidget(PiMeshApp(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Chats'));
+      await tester.pumpAndSettle();
+
+      final transcript = find.descendant(
+        of: find.byType(SessionPane),
+        matching: find.byType(ListView),
+      );
+      expect(transcript, findsOneWidget);
+      expect(find.text('Message 40'), findsOneWidget);
+
+      // Scroll up into the history: auto-scroll pauses and the floating
+      // jump button appears.
+      await tester.drag(transcript, const Offset(0, 900));
+      await tester.pumpAndSettle();
+      final jumpButton = find.byKey(const ValueKey('jump-to-bottom'));
+      expect(jumpButton, findsOneWidget);
+      expect(find.byTooltip('Jump to latest'), findsOneWidget);
+      expect(find.text('Message 40'), findsNothing);
+
+      // New messages do not yank the reader back down.
+      controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(42));
+      await tester.pumpAndSettle();
+      expect(jumpButton, findsOneWidget);
+      expect(find.text('Message 42'), findsNothing);
+
+      // Tapping the button glides to the bottom and resumes auto-scroll.
+      await tester.tap(jumpButton);
+      await tester.pumpAndSettle();
+      expect(find.text('Message 42'), findsOneWidget);
+      expect(jumpButton, findsNothing);
+
+      controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(43));
+      await tester.pumpAndSettle();
+      expect(find.text('Message 43'), findsOneWidget);
+      expect(jumpButton, findsNothing);
+    },
+  );
+
+  testWidgets('no jump button while the transcript fits on screen', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 'live-1', name: 'tiny', source: 'rpc', status: 'idle'),
+    ]);
+    controller.debugSeedMessages('machine-1', 'live-1', _chatMessages(2));
+    controller.openSessionPane('machine-1', 'live-1');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Message 2'), findsOneWidget);
+    expect(find.byKey(const ValueKey('jump-to-bottom')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+}
