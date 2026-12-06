@@ -1,0 +1,14 @@
+{
+  "name": "pi-mesh-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi TUI bridge extension for pi--mesh",
+  "license": "MIT",
+  "author": "wundervrc",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./extension/src/index.ts"
+    ]
+  }
+}

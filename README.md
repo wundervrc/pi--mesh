@@ -4,6 +4,20 @@ Drive your Pi Coding Agent sessions from your phone or from another computer, ov
 
 `pi--mesh` runs a small daemon on every machine where you use the `pi` CLI. The daemon keeps each session reachable, the Pi extension bridges your terminal sessions into it and the Flutter app lets you read, resume and steer those sessions from anywhere in your tailnet.
 
+## Download
+
+Prebuilt binaries are on the [releases page](https://github.com/wundervrc/pi--mesh/releases).
+
+- **Android:** APK, ready to sideload.
+- **iOS:** unsigned IPA for SideStore or AltStore.
+- **macOS:** Universal build for Apple Silicon and Intel.
+- **Linux:** x64 build.
+- **Windows:** x64 build.
+
+## Mobile chat
+
+The phone uses a compact chat view built for small screens. New messages auto-scroll to the latest and a **Jump to Bottom** button appears when you scroll back through history.
+
 ## What it does
 
 - Shows every Pi session in one list: live terminal sessions, sessions the daemon spawns itself and saved history from `~/.pi/agent/sessions/`.
@@ -56,15 +70,23 @@ It creates the config, installs and starts the user boot service, checks Tailsca
 
 ### 3. Install the Pi extension
 
+Install straight from GitHub, no local clone needed:
+
 ```sh
-pi install /path/to/pi--mesh/extension
+pi install git:github.com/wundervrc/pi--mesh
 ```
 
-Restart any running `pi` session. Inside Pi, `/mesh` prints the daemon status and `/mesh pair` prints a fresh pairing code.
+Restart any running `pi` session so the extension loads. Inside Pi, `/mesh` prints the daemon status and `/mesh pair` opens a QR code popup with the `pimesh://pair?...` link.
 
 ### 4. Pair the app
 
-Open the pi--mesh app, tap **Pair Machine** and paste the `pimesh://pair?...` link. A QR reader that shows the decoded text works too, because the QR code encodes the same payload. You can also type the HTTPS URL and the pairing code by hand.
+The easiest path is to get a QR code on screen and scan it with the built-in **Scan QR Code** button in the Android or iOS app. Any of these shows the code you need:
+
+- `pi-mesh-daemon pair` in a terminal.
+- The `/mesh pair` popup inside the Pi TUI.
+- The QR code that `pi-mesh-daemon setup` prints on first run.
+
+All three encode the same `pimesh://pair?...` payload. If you cannot scan, open **Pair Machine** in the app and paste the `pimesh://pair?...` link, or type the HTTPS URL and the pairing code by hand.
 
 ### 5. Link a second machine (optional)
 
