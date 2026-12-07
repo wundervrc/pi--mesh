@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
 class PairedMachine {
   final String machineId;
   final String hostname;
@@ -55,6 +58,58 @@ class LinkedPeer {
     os: (j['os'] as String?) ?? 'unknown',
     linkedAt: (j['linkedAt'] as String?) ?? '',
   );
+}
+
+/// One directory plus the subdirectories the remote machine reported for it.
+///
+/// [path] is the resolved directory: when [MeshController.listDirs] is called
+/// without a path the daemon answers with the remote machine's home directory,
+/// which lets the New Session dialog prefill a sensible working directory.
+class DirListing {
+  const DirListing({required this.path, this.entries = const []});
+
+  final String path;
+  final List<String> entries;
+
+  static const empty = DirListing(path: '');
+}
+
+/// A base64-encoded image block from Pi (user/assistant content or tool
+/// output) or an image the app is about to send to Pi.
+class ImageBlock {
+  ImageBlock({required this.data, required this.mimeType});
+
+  final String data;
+  final String mimeType;
+  Uint8List? _bytes;
+
+  /// Decoded image bytes, cached after the first access.
+  Uint8List get bytes {
+    final cached = _bytes;
+    if (cached != null) return cached;
+    Uint8List decoded;
+    try {
+      decoded = base64Decode(data);
+    } catch (_) {
+      decoded = Uint8List(0);
+    }
+    _bytes = decoded;
+    return decoded;
+  }
+
+  bool get hasData => data.trim().isNotEmpty;
+
+  static ImageBlock? fromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final data = raw['data'];
+    if (data is! String || data.trim().isEmpty) return null;
+    final rawMime = raw['mimeType'] ?? raw['mime_type'];
+    final mime =
+        (rawMime is String && rawMime.trim().isNotEmpty)
+            ? rawMime.trim()
+            : 'image/png';
+    return ImageBlock(data: data, mimeType: mime);
+  }
 }
 
 enum SessionSource { rpc, tui, saved }
@@ -218,6 +273,9 @@ class ToolCallBlock {
   bool isError;
   bool isRunning;
 
+  /// Images returned by the tool (for example a simulator screenshot).
+  final List<ImageBlock> images;
+
   ToolCallBlock({
     required this.id,
     required this.name,
@@ -225,7 +283,8 @@ class ToolCallBlock {
     this.resultText,
     this.isError = false,
     this.isRunning = false,
-  });
+    List<ImageBlock>? images,
+  }) : images = images ?? [];
 }
 
 class ChatMessage {
@@ -233,6 +292,7 @@ class ChatMessage {
   String text;
   String thinking;
   final List<ToolCallBlock> toolCalls;
+  final List<ImageBlock> images;
   final String? model;
   bool isStreaming;
 
@@ -241,9 +301,11 @@ class ChatMessage {
     this.text = '',
     this.thinking = '',
     List<ToolCallBlock>? toolCalls,
+    List<ImageBlock>? images,
     this.model,
     this.isStreaming = false,
-  }) : toolCalls = toolCalls ?? [];
+  }) : toolCalls = toolCalls ?? [],
+       images = images ?? [];
 
   static ChatMessage? fromPiJson(Map<String, dynamic> msg) {
     final role = (msg['role'] as String?) ?? '';
@@ -256,6 +318,7 @@ class ChatMessage {
     final buf = StringBuffer();
     final thinkBuf = StringBuffer();
     final tools = <ToolCallBlock>[];
+    final images = <ImageBlock>[];
 
     final content = msg['content'];
     if (content is String) {
@@ -270,6 +333,9 @@ class ChatMessage {
         } else if (t == 'thinking') {
           final th = block['thinking'] as String?;
           if (th != null) thinkBuf.write(th);
+        } else if (t == 'image') {
+          final image = ImageBlock.fromJson(block);
+          if (image != null) images.add(image);
         } else if (t == 'toolCall') {
           tools.add(
             ToolCallBlock(
@@ -287,6 +353,7 @@ class ChatMessage {
       text: buf.toString(),
       thinking: thinkBuf.toString(),
       toolCalls: tools,
+      images: images,
       model: msg['model'] as String?,
     );
   }

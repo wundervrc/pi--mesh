@@ -928,7 +928,6 @@ class _ChatsTab extends StatelessWidget {
                         : _statusColor(session, colors),
                 selected: index == activeIndex,
                 onSelect: () => controller.selectMobilePane(index),
-                onClose: () => controller.closeSessionPane(ref),
               );
             },
           ),
@@ -957,14 +956,12 @@ class _ChatSwitcherChip extends StatelessWidget {
     required this.statusColor,
     required this.selected,
     required this.onSelect,
-    required this.onClose,
   });
 
   final String title;
   final Color statusColor;
   final bool selected;
   final VoidCallback onSelect;
-  final VoidCallback onClose;
 
   @override
   Widget build(BuildContext context) {
@@ -977,7 +974,7 @@ class _ChatSwitcherChip extends StatelessWidget {
         borderRadius: BorderRadius.circular(15),
         child: Container(
           height: 30,
-          padding: const EdgeInsets.only(left: 9, right: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
             color:
                 selected
@@ -1014,22 +1011,6 @@ class _ChatSwitcherChip extends StatelessWidget {
                         selected ? colors.onSurface : colors.onSurfaceVariant,
                     fontSize: 12,
                     fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 2),
-              InkResponse(
-                onTap: onClose,
-                radius: 14,
-                child: Tooltip(
-                  message: 'Close chat',
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(
-                      Icons.close,
-                      size: 14,
-                      color: colors.onSurfaceVariant,
-                    ),
                   ),
                 ),
               ),

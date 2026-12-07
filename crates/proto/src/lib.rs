@@ -271,6 +271,8 @@ pub enum DaemonToTui {
         request_id: Option<String>,
         message: String,
         #[serde(default)]
+        images: Vec<ImageAttachment>,
+        #[serde(default)]
         streaming_behavior: Option<String>,
     },
     Abort {

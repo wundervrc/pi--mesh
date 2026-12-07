@@ -309,6 +309,7 @@ impl Hub {
                 .send(DaemonToTui::Prompt {
                     request_id: None,
                     message,
+                    images,
                     streaming_behavior,
                 })
                 .map_err(|_| anyhow::anyhow!("TUI session disconnected"))?;

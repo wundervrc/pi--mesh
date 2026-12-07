@@ -21,12 +21,16 @@ class _MachineConn {
 
 class MeshController extends ChangeNotifier {
   static const _prefsKey = 'pi_mesh_paired_machines_v1';
+  static const _draftsPrefsKey = 'pi_mesh_drafts_v1';
 
   final Map<String, _MachineConn> _conns = {};
   final Map<String, List<SessionSummary>> _sessionsByMachine = {};
   final Map<String, List<ChatMessage>> _messagesBySessionKey = {};
   final Map<String, String> _liveSnippetBySessionKey = {};
   final Map<String, Completer<Map<String, dynamic>>> _pendingRequests = {};
+
+  /// Unsent composer text keyed by `$machineId::$sessionId`.
+  final Map<String, String> _draftsBySessionKey = {};
 
   /// All currently open chat panes (desktop split-grid + mobile quick-switcher).
   final List<SessionPaneRef> openPanes = [];
@@ -142,6 +146,42 @@ class MeshController extends ChangeNotifier {
   String? liveSnippetFor(String machineId, String sessionId) =>
       _liveSnippetBySessionKey['$machineId::$sessionId'];
 
+  /// Saved (unsent) composer text for a session, or an empty string.
+  String draftFor(String machineId, String sessionId) =>
+      _draftsBySessionKey['$machineId::$sessionId'] ?? '';
+
+  /// Stores composer text so it survives switching chats, tabs and restarts.
+  ///
+  /// Every change is written straight to [SharedPreferences] (best-effort)
+  /// so an app kill cannot lose the last few keystrokes. [flushDrafts] waits
+  /// for that write in tests.
+  void setDraft(String machineId, String sessionId, String text) {
+    final key = '$machineId::$sessionId';
+    final current = _draftsBySessionKey[key] ?? '';
+    if (current == text) return;
+    if (text.trim().isEmpty) {
+      _draftsBySessionKey.remove(key);
+    } else {
+      _draftsBySessionKey[key] = text;
+    }
+    unawaited(_persistDrafts());
+  }
+
+  /// Waits for the latest draft write to reach [SharedPreferences].
+  @visibleForTesting
+  Future<void> flushDrafts() async {
+    await _persistDrafts();
+  }
+
+  Future<void> _persistDrafts() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_draftsPrefsKey, jsonEncode(_draftsBySessionKey));
+    } catch (_) {
+      // Local persistence is best-effort (e.g. in widget tests or sandboxes).
+    }
+  }
+
   Future<void> init() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -153,6 +193,20 @@ class MeshController extends ChangeNotifier {
             if (item is Map<String, dynamic>) {
               final m = PairedMachine.fromJson(item);
               _addAndConnect(m);
+            }
+          }
+        } catch (_) {}
+      }
+      final rawDrafts = prefs.getString(_draftsPrefsKey);
+      if (rawDrafts != null && rawDrafts.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawDrafts);
+          if (decoded is Map<String, dynamic>) {
+            for (final entry in decoded.entries) {
+              final value = entry.value;
+              if (value is String && value.trim().isNotEmpty) {
+                _draftsBySessionKey[entry.key] = value;
+              }
             }
           }
         } catch (_) {}
@@ -566,43 +620,62 @@ class MeshController extends ChangeNotifier {
     return null;
   }
 
-  Future<List<String>> listDirs(String machineId, {String? path}) async {
+  /// Lists subdirectories and returns the resolved directory alongside them.
+  ///
+  /// With no [path], the daemon resolves the remote machine's home directory
+  /// and reports it back in `path`, which the New Session dialog uses to
+  /// prefill the Working Directory field.
+  Future<DirListing> listDirs(String machineId, {String? path}) async {
+    final requestedPath = path?.trim() ?? '';
     final reqId = 'dirs-${DateTime.now().microsecondsSinceEpoch}';
     final completer = Completer<Map<String, dynamic>>();
     _pendingRequests[reqId] = completer;
     _send(machineId, {
       'type': 'list_dirs',
       'request_id': reqId,
-      if (path != null) 'path': path,
+      if (requestedPath.isNotEmpty) 'path': requestedPath,
     });
     final resp = await completer.future.timeout(
       const Duration(seconds: 10),
       onTimeout: () {
         _pendingRequests.remove(reqId);
-        return {'entries': <dynamic>[]};
+        return <String, dynamic>{};
       },
     );
-    return (resp['entries'] as List<dynamic>?)
+    final resolved = (resp['path'] as String?)?.trim() ?? '';
+    final entries =
+        (resp['entries'] as List<dynamic>?)
             ?.map((e) => e.toString())
+            .where((e) => e.trim().isNotEmpty)
             .toList() ??
-        const [];
+        const <String>[];
+    return DirListing(
+      path: resolved.isNotEmpty ? resolved : requestedPath,
+      entries: entries,
+    );
   }
 
   void sendPrompt(
     String machineId,
     String sessionId,
     String message, {
+    List<ImageBlock> images = const [],
     String? streamingBehavior,
   }) {
     final key = '$machineId::$sessionId';
     final msgs = _messagesBySessionKey.putIfAbsent(key, () => []);
-    msgs.add(ChatMessage(role: 'user', text: message));
+    msgs.add(ChatMessage(role: 'user', text: message, images: images));
     notifyListeners();
 
     _send(machineId, {
       'type': 'send_prompt',
       'session_id': sessionId,
       'message': message,
+      if (images.isNotEmpty)
+        'images': [
+          for (final image in images)
+            {'data': image.data, 'mimeType': image.mimeType},
+        ],
       if (streamingBehavior != null) 'streaming_behavior': streamingBehavior,
     });
   }
@@ -766,10 +839,17 @@ class MeshController extends ChangeNotifier {
         final callId = item['toolCallId'] as String?;
         final isErr = (item['isError'] as bool?) ?? false;
         final text = _extractText(item['content']);
+        final images = _extractImages(item['content']);
         if (callId != null && toolIndex.containsKey(callId)) {
-          toolIndex[callId]!.resultText = text;
-          toolIndex[callId]!.isError = isErr;
-          toolIndex[callId]!.isRunning = false;
+          final tool = toolIndex[callId]!;
+          tool.resultText = text;
+          tool.isError = isErr;
+          tool.isRunning = false;
+          if (images.isNotEmpty) {
+            tool.images
+              ..clear()
+              ..addAll(images);
+          }
         }
         continue;
       }
@@ -803,11 +883,17 @@ class MeshController extends ChangeNotifier {
           );
         } else if (role == 'user') {
           final text = _extractText(m['content']);
-          // Avoid duplicate echo if we optimistically added the same user prompt.
-          if (msgs.isEmpty ||
-              msgs.last.role != 'user' ||
-              msgs.last.text != text) {
-            msgs.add(ChatMessage(role: 'user', text: text));
+          final images = _extractImages(m['content']);
+          // Avoid duplicate echo if we optimistically added the same user prompt,
+          // but merge in any images the daemon echoed back.
+          if (msgs.isNotEmpty &&
+              msgs.last.role == 'user' &&
+              msgs.last.text == text) {
+            if (msgs.last.images.isEmpty && images.isNotEmpty) {
+              msgs.last.images.addAll(images);
+            }
+          } else {
+            msgs.add(ChatMessage(role: 'user', text: text, images: images));
           }
         }
         break;
@@ -863,16 +949,40 @@ class MeshController extends ChangeNotifier {
         }
         break;
 
+      case 'tool_execution_update':
+        final id = (ev['toolCallId'] as String?) ?? '';
+        final update = ev['partialResult'] ?? ev['result'] ?? ev['content'];
+        final tc = _findToolCall(msgs, id);
+        if (tc != null && update != null) {
+          final content =
+              update is Map ? (update['content'] ?? update) : update;
+          final text = _extractText(content);
+          final images = _extractImages(content);
+          if (text.isNotEmpty) tc.resultText = text;
+          if (images.isNotEmpty) {
+            tc.images
+              ..clear()
+              ..addAll(images);
+          }
+        }
+        break;
+
       case 'tool_execution_end':
         final id = (ev['toolCallId'] as String?) ?? '';
         final isErr = (ev['isError'] as bool?) ?? false;
         final res = ev['result'] as Map<String, dynamic>?;
         final text = _extractText(res?['content']);
+        final images = _extractImages(res?['content']);
         final tc = _findToolCall(msgs, id);
         if (tc != null) {
           tc.isRunning = false;
           tc.isError = isErr;
           tc.resultText = text;
+          if (images.isNotEmpty) {
+            tc.images
+              ..clear()
+              ..addAll(images);
+          }
         }
         break;
 
@@ -907,6 +1017,18 @@ class MeshController extends ChangeNotifier {
       return buf.toString();
     }
     return '';
+  }
+
+  List<ImageBlock> _extractImages(dynamic content) {
+    if (content is! List) return const [];
+    final images = <ImageBlock>[];
+    for (final block in content) {
+      if (block is Map && block['type'] == 'image') {
+        final image = ImageBlock.fromJson(block);
+        if (image != null) images.add(image);
+      }
+    }
+    return images;
   }
 
   @override

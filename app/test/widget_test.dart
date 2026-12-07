@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pi_mesh_app/main.dart';
 import 'package:pi_mesh_app/mesh_controller.dart';
 import 'package:pi_mesh_app/models.dart';
+import 'package:pi_mesh_app/widgets/dialogs.dart';
 import 'package:pi_mesh_app/widgets/qr_scanner_page.dart';
 import 'package:pi_mesh_app/widgets/session_pane.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -260,10 +261,17 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('refactor'), findsWidgets);
-    expect(find.byTooltip('Copy Terminal Resume Command'), findsOneWidget);
+    // Primary actions live on the row; secondary actions live in the ⋯ menu.
     expect(find.byTooltip('Abort'), findsOneWidget);
-    expect(find.byTooltip('Stop RPC'), findsOneWidget);
+    expect(find.byTooltip('More actions'), findsOneWidget);
     expect(find.byTooltip('Close Pane'), findsOneWidget);
+    expect(find.byTooltip('Copy Terminal Resume Command'), findsNothing);
+    expect(find.byTooltip('Stop RPC'), findsNothing);
+
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Copy Terminal Resume Command'), findsOneWidget);
+    expect(find.text('Stop RPC'), findsOneWidget);
   });
   test('session titles fall back through name, folder and preview', () {
     SessionSummary build({
@@ -340,21 +348,30 @@ void main() {
 
       expect(tester.takeException(), isNull);
 
-      // The pane header is a single ~40px row.
+      // The pane header is a single ~46px row with roomy touch targets.
       final header = find.byKey(const ValueKey('session-pane-header'));
       expect(header, findsOneWidget);
-      expect(tester.getSize(header).height, lessThanOrEqualTo(42));
+      expect(tester.getSize(header).height, lessThanOrEqualTo(48));
       expect(
         find.descendant(of: header, matching: find.text('refactor')),
         findsOneWidget,
       );
       // The working directory is no longer a second header line.
       expect(find.text('/home/me/refactor'), findsNothing);
-      // Header actions stay available as tooltip-only icons.
-      expect(find.byTooltip('Copy Terminal Resume Command'), findsOneWidget);
-      expect(find.byTooltip('Abort'), findsOneWidget);
-      expect(find.byTooltip('Stop RPC'), findsOneWidget);
+      // A single row keeps Close plus the ⋯ secondary-action menu; Abort is
+      // only shown while the session is actually working.
+      expect(find.byTooltip('Abort'), findsNothing);
+      expect(find.byTooltip('More actions'), findsOneWidget);
       expect(find.byTooltip('Close Pane'), findsOneWidget);
+      expect(find.byTooltip('Copy Terminal Resume Command'), findsNothing);
+      expect(find.byTooltip('Stop RPC'), findsNothing);
+
+      await tester.tap(find.byTooltip('More actions'));
+      await tester.pumpAndSettle();
+      expect(find.text('Copy Terminal Resume Command'), findsOneWidget);
+      expect(find.text('Stop RPC'), findsNothing);
+      await tester.tapAt(const Offset(20, 300));
+      await tester.pumpAndSettle();
 
       // The amber resume banner is gone; the composer hint carries it.
       expect(
@@ -539,4 +556,289 @@ void main() {
     expect(find.byKey(const ValueKey('jump-to-bottom')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('drafts survive chat swaps and persist across restarts', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 's1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 's2', name: 'beta', source: 'rpc', status: 'idle'),
+    ]);
+    controller.openSessionPane('machine-1', 's1');
+    controller.openSessionPane('machine-1', 's2');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    final composerFinder = find.descendant(
+      of: find.byType(SessionPane),
+      matching: find.byType(TextField),
+    );
+    TextField composer() => tester.widget<TextField>(composerFinder);
+
+    expect(composer().controller!.text, isEmpty);
+    await tester.enterText(composerFinder, 'beta draft');
+    await tester.pump();
+    expect(controller.draftFor('machine-1', 's2'), 'beta draft');
+
+    // Switching to alpha shows alpha's own (empty) draft...
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('chat-switcher-strip')),
+        matching: find.text('alpha'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(composer().controller!.text, isEmpty);
+
+    await tester.enterText(composerFinder, 'alpha draft');
+    await tester.pump();
+    expect(controller.draftFor('machine-1', 's1'), 'alpha draft');
+
+    // ...and switching back restores beta's unsent text.
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('chat-switcher-strip')),
+        matching: find.text('beta'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(composer().controller!.text, 'beta draft');
+
+    // Drafts are persisted, so a fresh controller after an app restart
+    // restores both chats.
+    await controller.flushDrafts();
+    final restored = MeshController();
+    addTearDown(restored.dispose);
+    await restored.init();
+    expect(restored.draftFor('machine-1', 's2'), 'beta draft');
+    expect(restored.draftFor('machine-1', 's1'), 'alpha draft');
+
+    // Sending clears the draft.
+    await tester.tap(find.text('Send'));
+    await tester.pumpAndSettle();
+    expect(composer().controller!.text, isEmpty);
+    expect(controller.draftFor('machine-1', 's2'), isEmpty);
+  });
+
+  testWidgets('chat switcher chips no longer have a close button', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 's1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 's2', name: 'beta', source: 'rpc', status: 'idle'),
+    ]);
+    controller.openSessionPane('machine-1', 's1');
+    controller.openSessionPane('machine-1', 's2');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    final strip = find.byKey(const ValueKey('chat-switcher-strip'));
+    expect(strip, findsOneWidget);
+    expect(
+      find.descendant(of: strip, matching: find.byIcon(Icons.close)),
+      findsNothing,
+    );
+    expect(find.byTooltip('Close chat'), findsNothing);
+    // Chat windows still carry their own close control.
+    expect(find.byTooltip('Close Pane'), findsOneWidget);
+  });
+
+  testWidgets(
+    'inline images render in bubbles and tool cards with a lightbox',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final controller = MeshController();
+      addTearDown(controller.dispose);
+      controller.debugSeedSessions('machine-1', 'workstation', [
+        _sessionJson(
+          id: 'live-1',
+          name: 'screens',
+          source: 'rpc',
+          status: 'idle',
+        ),
+      ]);
+      controller.debugSeedMessages('machine-1', 'live-1', [
+        <String, dynamic>{
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': 'Look at this'},
+            {'type': 'image', 'data': _onePixelPng, 'mimeType': 'image/png'},
+          ],
+        },
+        <String, dynamic>{
+          'role': 'assistant',
+          'content': [
+            {'type': 'text', 'text': 'Captured the simulator.'},
+            {
+              'type': 'toolCall',
+              'id': 'tool-1',
+              'name': 'screenshot',
+              'arguments': {},
+            },
+          ],
+        },
+        <String, dynamic>{
+          'role': 'toolResult',
+          'toolCallId': 'tool-1',
+          'content': [
+            {'type': 'text', 'text': 'saved to /tmp/shot.png'},
+            {'type': 'image', 'data': _onePixelPng, 'mimeType': 'image/png'},
+          ],
+        },
+      ]);
+      controller.openSessionPane('machine-1', 'live-1');
+
+      await tester.pumpWidget(PiMeshApp(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Chats'));
+      await tester.pumpAndSettle();
+
+      // One image in the user bubble, one attached to the tool card and visible
+      // even though the tool output itself is collapsed.
+      expect(find.byType(Image), findsNWidgets(2));
+
+      await tester.tap(find.byType(Image).first);
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('image-lightbox-close')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('image-lightbox-close')));
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsNothing);
+
+      // A photo-only prompt immediately appears in the optimistic user bubble.
+      controller.sendPrompt(
+        'machine-1',
+        'live-1',
+        '',
+        images: [ImageBlock(data: _onePixelPng, mimeType: 'image/png')],
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsNWidgets(3));
+    },
+  );
+
+  testWidgets('new session dialog autofills the remote home directory', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = _FakeMeshController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder:
+                (context) => Center(
+                  child: FilledButton(
+                    onPressed: () => showNewSessionDialog(context, controller),
+                    child: const Text('Open new session'),
+                  ),
+                ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open new session'));
+    await tester.pumpAndSettle();
+
+    // No path is sent for the first lookup; the daemon resolves the remote
+    // home directory and the text box is filled with it.
+    expect(controller.lastRequestedPath, isNull);
+    TextField pathField() =>
+        tester.widget<TextField>(find.byType(TextField).first);
+    expect(pathField().controller!.text, '/home/remote');
+    expect(find.text('projects'), findsOneWidget);
+
+    // Tapping a directory browses into it and reveals the Up chip.
+    await tester.tap(find.text('projects'));
+    await tester.pumpAndSettle();
+    expect(controller.lastRequestedPath, '/home/remote/projects');
+    expect(pathField().controller!.text, '/home/remote/projects');
+    expect(find.text('Up'), findsOneWidget);
+
+    await tester.tap(find.byType(ActionChip));
+    await tester.pumpAndSettle();
+    expect(pathField().controller!.text, '/home/remote');
+    expect(find.text('Up'), findsNothing);
+
+    // There is no folder-icon "browse" button next to the text box.
+    expect(find.byTooltip('Browse directories'), findsNothing);
+    expect(find.byIcon(Icons.folder_open), findsNothing);
+  });
+}
+
+const _onePixelPng =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk'
+    '+A8AAwMCAO+/p9sAAAAASUVORK5CYII=';
+
+class _FakeMeshController extends MeshController {
+  String? lastRequestedPath;
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  List<PairedMachine> get machines => const [
+    PairedMachine(
+      machineId: 'machine-1',
+      hostname: 'remote',
+      url: 'wss://remote.example',
+      deviceToken: 'token',
+      os: 'linux',
+    ),
+  ];
+
+  @override
+  bool isMachineConnected(String machineId) => true;
+
+  @override
+  Future<DirListing> listDirs(String machineId, {String? path}) async {
+    lastRequestedPath = path;
+    final target = path?.trim() ?? '';
+    if (target.isEmpty || target == '/home/remote') {
+      return const DirListing(
+        path: '/home/remote',
+        entries: ['/home/remote/projects', '/home/remote/shots'],
+      );
+    }
+    if (target == '/home/remote/projects') {
+      return const DirListing(
+        path: '/home/remote/projects',
+        entries: ['/home/remote/projects/app'],
+      );
+    }
+    return DirListing(path: target, entries: const []);
+  }
 }

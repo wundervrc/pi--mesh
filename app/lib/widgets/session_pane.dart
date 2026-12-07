@@ -1,8 +1,13 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../mesh_controller.dart';
 import '../models.dart';
+
+enum _PaneMenuAction { copyResume, stopRpc }
 
 /// A self-contained live chat pane for one `(machineId, sessionId)` pair.
 class SessionPane extends StatefulWidget {
@@ -35,8 +40,11 @@ class _SessionPaneState extends State<SessionPane> {
   final ScrollController _scrollController = ScrollController();
   final TextEditingController _composer = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
+  final ImagePicker _imagePicker = ImagePicker();
+  final List<ImageBlock> _attachedImages = [];
   String _streamingBehavior = 'steer';
   bool _sending = false;
+  bool _pickingImage = false;
 
   /// True while the viewport shows (or is within [_bottomThreshold] of) the
   /// newest message, and also while the transcript does not scroll at all.
@@ -51,6 +59,7 @@ class _SessionPaneState extends State<SessionPane> {
     super.initState();
     _scrollController.addListener(_onScroll);
     widget.controller.addListener(_onControllerChanged);
+    _loadSavedDraft();
   }
 
   @override
@@ -63,6 +72,8 @@ class _SessionPaneState extends State<SessionPane> {
     if (oldWidget.machineId != widget.machineId ||
         oldWidget.sessionId != widget.sessionId) {
       _isAtBottom = true;
+      _attachedImages.clear();
+      _loadSavedDraft();
       _scheduleAutoScrollToBottom();
     }
   }
@@ -147,6 +158,61 @@ class _SessionPaneState extends State<SessionPane> {
   bool _isWorking(SessionSummary session) =>
       session.status == SessionStatus.working ||
       session.status == SessionStatus.compacting;
+
+  /// Loads the auto-saved draft for the current chat into the composer.
+  void _loadSavedDraft() {
+    final draft = widget.controller.draftFor(
+      widget.machineId,
+      widget.sessionId,
+    );
+    if (_composer.text == draft) return;
+    _composer.value = TextEditingValue(
+      text: draft,
+      selection: TextSelection.collapsed(offset: draft.length),
+    );
+  }
+
+  void _onComposerChanged(String text) {
+    widget.controller.setDraft(widget.machineId, widget.sessionId, text);
+  }
+
+  Future<void> _pickImage() async {
+    if (_pickingImage || _sending) return;
+    setState(() => _pickingImage = true);
+    try {
+      final picked = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 2048,
+        imageQuality: 90,
+      );
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) return;
+      final image = ImageBlock(
+        data: base64Encode(bytes),
+        mimeType: _mimeTypeForName(picked.name),
+      );
+      if (!mounted) return;
+      setState(() => _attachedImages.add(image));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Could not attach photo: $error')));
+    } finally {
+      if (mounted) setState(() => _pickingImage = false);
+    }
+  }
+
+  String _mimeTypeForName(String name) {
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.bmp')) return 'image/bmp';
+    if (lower.endsWith('.heic')) return 'image/heic';
+    return 'image/png';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -331,7 +397,8 @@ class _SessionPaneState extends State<SessionPane> {
     );
   }
 
-  /// One ~40px row: status dot, title, machine pill and tooltip-only actions.
+  /// One ~46px row: status dot, title, machine pill, then generous 40x40
+  /// touch targets for Abort (while working), secondary actions and Close.
   /// The working directory moves into the title tooltip to save a line.
   Widget _buildCompactHeader(BuildContext context, SessionSummary session) {
     final theme = Theme.of(context);
@@ -342,8 +409,8 @@ class _SessionPaneState extends State<SessionPane> {
 
     return Container(
       key: const ValueKey('session-pane-header'),
-      height: 40,
-      padding: const EdgeInsets.only(left: 10, right: 4),
+      height: 46,
+      padding: const EdgeInsets.only(left: 10, right: 2),
       decoration: BoxDecoration(
         color: colors.surfaceContainerHigh,
         border: Border(
@@ -381,9 +448,9 @@ class _SessionPaneState extends State<SessionPane> {
               ),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 4),
           ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 104),
+            constraints: const BoxConstraints(maxWidth: 96),
             child: Tooltip(
               message: '${session.machineHostname} - ${session.cwd}',
               child: _MetaPill(
@@ -393,41 +460,71 @@ class _SessionPaneState extends State<SessionPane> {
               ),
             ),
           ),
-          const SizedBox(width: 2),
-          _PaneIconAction(
-            icon: Icons.terminal_outlined,
-            tooltip: 'Copy Terminal Resume Command',
-            dense: true,
-            onPressed:
-                session.sessionFile == null
-                    ? null
-                    : () => _copyResumeCommand(context, session),
-          ),
-          _PaneIconAction(
-            icon: Icons.stop_circle_outlined,
-            tooltip: 'Abort',
-            dense: true,
-            color: colors.error,
-            onPressed:
-                working
-                    ? () => widget.controller.abortSession(
+          if (working)
+            _PaneIconAction(
+              icon: Icons.stop_circle_outlined,
+              tooltip: 'Abort',
+              dense: true,
+              color: colors.error,
+              onPressed:
+                  () => widget.controller.abortSession(
+                    widget.machineId,
+                    widget.sessionId,
+                  ),
+            ),
+          SizedBox(
+            width: 40,
+            height: 40,
+            child: PopupMenuButton<_PaneMenuAction>(
+              key: const ValueKey('session-more-actions'),
+              tooltip: 'More actions',
+              padding: EdgeInsets.zero,
+              iconSize: 20,
+              constraints: const BoxConstraints(minWidth: 280, maxWidth: 340),
+              icon: Icon(
+                Icons.more_horiz,
+                size: 20,
+                color: colors.onSurfaceVariant,
+              ),
+              onSelected: (action) {
+                switch (action) {
+                  case _PaneMenuAction.copyResume:
+                    _copyResumeCommand(context, session);
+                    break;
+                  case _PaneMenuAction.stopRpc:
+                    widget.controller.stopSession(
                       widget.machineId,
                       widget.sessionId,
-                    )
-                    : null,
-          ),
-          _PaneIconAction(
-            icon: Icons.power_settings_new_outlined,
-            tooltip: 'Stop RPC',
-            dense: true,
-            color: colors.error,
-            onPressed:
-                isRpc
-                    ? () => widget.controller.stopSession(
-                      widget.machineId,
-                      widget.sessionId,
-                    )
-                    : null,
+                    );
+                    break;
+                }
+              },
+              itemBuilder:
+                  (context) => [
+                    PopupMenuItem<_PaneMenuAction>(
+                      value: _PaneMenuAction.copyResume,
+                      enabled: session.sessionFile != null,
+                      child: const Row(
+                        children: [
+                          Icon(Icons.terminal_outlined, size: 18),
+                          SizedBox(width: 10),
+                          Flexible(child: Text('Copy Terminal Resume Command')),
+                        ],
+                      ),
+                    ),
+                    if (isRpc)
+                      const PopupMenuItem<_PaneMenuAction>(
+                        value: _PaneMenuAction.stopRpc,
+                        child: Row(
+                          children: [
+                            Icon(Icons.power_settings_new_outlined, size: 18),
+                            SizedBox(width: 10),
+                            Flexible(child: Text('Stop RPC')),
+                          ],
+                        ),
+                      ),
+                  ],
+            ),
           ),
           _PaneIconAction(
             icon: Icons.close,
@@ -553,6 +650,22 @@ class _SessionPaneState extends State<SessionPane> {
                 ],
               ),
             ),
+          if (_attachedImages.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final image in _attachedImages)
+                    _AttachmentChip(
+                      image: image,
+                      onRemove:
+                          () => setState(() => _attachedImages.remove(image)),
+                    ),
+                ],
+              ),
+            ),
           Row(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
@@ -564,6 +677,7 @@ class _SessionPaneState extends State<SessionPane> {
                   maxLines: 5,
                   textInputAction: TextInputAction.newline,
                   style: theme.textTheme.bodyMedium,
+                  onChanged: _onComposerChanged,
                   decoration: InputDecoration(
                     hintText:
                         saved ? 'Resume with a prompt...' : 'Message Pi...',
@@ -581,7 +695,25 @@ class _SessionPaneState extends State<SessionPane> {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
+              IconButton(
+                key: const ValueKey('attach-photo'),
+                tooltip: 'Attach photo',
+                onPressed: _sending || _pickingImage ? null : _pickImage,
+                icon:
+                    _pickingImage
+                        ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                        : const Icon(Icons.image_outlined, size: 22),
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                style: IconButton.styleFrom(
+                  foregroundColor: colors.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 4),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
                   visualDensity: VisualDensity.compact,
@@ -607,7 +739,8 @@ class _SessionPaneState extends State<SessionPane> {
 
   Future<void> _send(SessionSummary session) async {
     final text = _composer.text.trim();
-    if (text.isEmpty || _sending) return;
+    final images = List<ImageBlock>.of(_attachedImages);
+    if ((text.isEmpty && images.isEmpty) || _sending) return;
     setState(() => _sending = true);
     try {
       if (session.source == SessionSource.saved) {
@@ -620,7 +753,13 @@ class _SessionPaneState extends State<SessionPane> {
         if (resumed == null) {
           throw Exception('The machine did not return a resumed session.');
         }
-        widget.controller.sendPrompt(widget.machineId, resumed.id, text);
+        widget.controller.sendPrompt(
+          widget.machineId,
+          resumed.id,
+          text,
+          images: images,
+          streamingBehavior: _isWorking(session) ? _streamingBehavior : null,
+        );
         widget.controller.closeSessionPane(
           SessionPaneRef(widget.machineId, widget.sessionId),
         );
@@ -629,11 +768,16 @@ class _SessionPaneState extends State<SessionPane> {
           widget.machineId,
           widget.sessionId,
           text,
+          images: images,
           streamingBehavior: _isWorking(session) ? _streamingBehavior : null,
         );
       }
+      widget.controller.setDraft(widget.machineId, widget.sessionId, '');
       _composer.clear();
-      if (mounted) _composerFocus.requestFocus();
+      if (mounted) {
+        setState(() => _attachedImages.clear());
+        _composerFocus.requestFocus();
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -913,18 +1057,18 @@ class _PaneIconAction extends StatelessWidget {
   final VoidCallback? onPressed;
   final Color? color;
 
-  /// 30px square instead of 34px, for the single-row compact header.
+  /// 40px square with 20px icons for the compact header's phone touch targets.
   final bool dense;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final foreground = color ?? colors.onSurfaceVariant;
-    final side = dense ? 30.0 : 34.0;
+    final side = dense ? 40.0 : 34.0;
     return IconButton(
       tooltip: tooltip,
       onPressed: onPressed,
-      icon: Icon(icon, size: dense ? 17 : 18),
+      icon: Icon(icon, size: dense ? 20 : 18),
       style: IconButton.styleFrom(
         foregroundColor: foreground,
         disabledForegroundColor: colors.onSurfaceVariant.withValues(
@@ -1029,7 +1173,13 @@ class _ChatBubble extends StatelessWidget {
               const SizedBox(height: 4),
               _RichMessageText(text: message.text),
             ],
-            if (message.text.isEmpty && message.toolCalls.isEmpty)
+            if (message.images.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              _MessageImages(images: message.images),
+            ],
+            if (message.text.isEmpty &&
+                message.toolCalls.isEmpty &&
+                message.images.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 4),
                 child: Text(
@@ -1060,12 +1210,13 @@ class _ThinkingSection extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.55),
+    return Material(
+      color: colors.surface.withValues(alpha: 0.55),
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.4)),
+        side: BorderSide(color: colors.outlineVariant.withValues(alpha: 0.4)),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Theme(
         data: theme.copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
@@ -1240,12 +1391,13 @@ class _ToolCallCard extends StatelessWidget {
             ? 'Failed'
             : 'OK';
 
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.surface.withValues(alpha: 0.5),
+    return Material(
+      color: colors.surface.withValues(alpha: 0.5),
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(9),
-        border: Border.all(color: statusColor.withValues(alpha: 0.3)),
+        side: BorderSide(color: statusColor.withValues(alpha: 0.3)),
       ),
+      clipBehavior: Clip.antiAlias,
       child: Theme(
         data: theme.copyWith(dividerColor: Colors.transparent),
         child: ExpansionTile(
@@ -1294,6 +1446,19 @@ class _ToolCallCard extends StatelessWidget {
               ),
             ],
           ),
+          // Tool screenshots stay visible even while the text output is
+          // collapsed, so simulator shots and generated UI prototypes pop.
+          subtitle:
+              tool.images.isEmpty
+                  ? null
+                  : Padding(
+                    padding: const EdgeInsets.only(top: 4, bottom: 2),
+                    child: _MessageImages(
+                      images: tool.images,
+                      thumbWidth: 104,
+                      thumbHeight: 78,
+                    ),
+                  ),
           children: [
             if (tool.argsText.trim().isNotEmpty) ...[
               Align(
@@ -1527,6 +1692,209 @@ class _ExtensionDialogBannerState extends State<_ExtensionDialogBanner> {
                 ),
               ],
             ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Inline thumbnails for images in a chat bubble or tool result.
+class _MessageImages extends StatelessWidget {
+  const _MessageImages({
+    required this.images,
+    this.thumbWidth = 136,
+    this.thumbHeight = 102,
+  });
+
+  final List<ImageBlock> images;
+  final double thumbWidth;
+  final double thumbHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(
+      spacing: 7,
+      runSpacing: 7,
+      children: [
+        for (final image in images)
+          _ImageThumb(image: image, width: thumbWidth, height: thumbHeight),
+      ],
+    );
+  }
+}
+
+class _ImageThumb extends StatelessWidget {
+  const _ImageThumb({
+    required this.image,
+    required this.width,
+    required this.height,
+  });
+
+  final ImageBlock image;
+  final double width;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: 'Tap to view image',
+      child: GestureDetector(
+        onTap: () => showImageLightbox(context, image),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Container(
+            width: width,
+            height: height,
+            color: colors.surfaceContainerHighest,
+            child: Image.memory(
+              image.bytes,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder:
+                  (context, error, stackTrace) => Center(
+                    child: Icon(
+                      Icons.broken_image_outlined,
+                      size: 22,
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Removable thumbnail shown above the composer for a picked photo.
+class _AttachmentChip extends StatelessWidget {
+  const _AttachmentChip({required this.image, required this.onRemove});
+
+  final ImageBlock image;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Container(
+      height: 44,
+      padding: const EdgeInsets.fromLTRB(3, 3, 4, 3),
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: colors.outlineVariant),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(7),
+            child: SizedBox(
+              width: 38,
+              height: 38,
+              child: Image.memory(
+                image.bytes,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                errorBuilder:
+                    (context, error, stackTrace) => Icon(
+                      Icons.image_outlined,
+                      size: 18,
+                      color: colors.onSurfaceVariant,
+                    ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            'Photo',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: colors.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(width: 2),
+          InkWell(
+            onTap: onRemove,
+            customBorder: const CircleBorder(),
+            child: Tooltip(
+              message: 'Remove photo',
+              child: SizedBox(
+                width: 32,
+                height: 38,
+                child: Icon(
+                  Icons.close,
+                  size: 16,
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Opens a dark, pinch-to-zoom full-screen view of [image].
+Future<void> showImageLightbox(BuildContext context, ImageBlock image) {
+  return showDialog<void>(
+    context: context,
+    useSafeArea: false,
+    barrierColor: Colors.black.withValues(alpha: 0.92),
+    builder: (context) => _ImageLightbox(image: image),
+  );
+}
+
+class _ImageLightbox extends StatelessWidget {
+  const _ImageLightbox({required this.image});
+
+  final ImageBlock image;
+
+  @override
+  Widget build(BuildContext context) {
+    return Dialog.fullscreen(
+      backgroundColor: Colors.black,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: InteractiveViewer(
+              minScale: 0.7,
+              maxScale: 6,
+              boundaryMargin: const EdgeInsets.all(48),
+              child: Center(
+                child: Image.memory(
+                  image.bytes,
+                  fit: BoxFit.contain,
+                  errorBuilder:
+                      (context, error, stackTrace) => const Icon(
+                        Icons.broken_image_outlined,
+                        size: 48,
+                        color: Colors.white54,
+                      ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            top: 6,
+            right: 6,
+            child: SafeArea(
+              child: IconButton(
+                key: const ValueKey('image-lightbox-close'),
+                tooltip: 'Close image',
+                onPressed: () => Navigator.of(context).pop(),
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.black.withValues(alpha: 0.55),
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(48, 48),
+                ),
+                icon: const Icon(Icons.close, size: 26),
+              ),
+            ),
+          ),
         ],
       ),
     );

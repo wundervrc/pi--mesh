@@ -28,6 +28,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan pi--mesh QR codes to pair your machines.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Attach photos and screenshots to your Pi chats.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

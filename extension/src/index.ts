@@ -15,6 +15,13 @@ interface AgentTokenFile {
   token: string;
 }
 
+/** Pi content block carrying an image attached to a user prompt. */
+interface ImageBlock {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
 /** Thinking levels Pi accepts over the daemon socket (pi-agent-core ThinkingLevel). */
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -425,7 +432,31 @@ export default function (pi: ExtensionAPI) {
             request_id: cmd.request_id,
             messages: extractMessages(latestCtx),
           });
-        } else if (kind === "prompt" && typeof cmd.message === "string") {
+        } else if (
+          kind === "prompt" &&
+          (typeof cmd.message === "string" || (Array.isArray(cmd.images) && cmd.images.length > 0))
+        ) {
+          const message = typeof cmd.message === "string" ? cmd.message : "";
+          // The app sends { data, mimeType } (camelCase over the wire, snake_case from Rust);
+          // Pi only accepts images as content blocks alongside the text.
+          const imageBlocks: ImageBlock[] = Array.isArray(cmd.images)
+            ? cmd.images.flatMap((raw) => {
+                const image = raw as { data?: unknown; mimeType?: unknown; mime_type?: unknown };
+                if (!image || typeof image.data !== "string" || !image.data) return [];
+                const mimeType =
+                  typeof image.mimeType === "string"
+                    ? image.mimeType
+                    : typeof image.mime_type === "string"
+                      ? image.mime_type
+                      : "";
+                if (!mimeType) return [];
+                return [{ type: "image" as const, data: image.data, mimeType }];
+              })
+            : [];
+          const content =
+            imageBlocks.length > 0
+              ? [...(message ? [{ type: "text" as const, text: message }] : []), ...imageBlocks]
+              : message;
           const behavior = cmd.streaming_behavior;
           const deliverAs =
             behavior === "steer" || behavior === "followUp"
@@ -434,7 +465,7 @@ export default function (pi: ExtensionAPI) {
                 ? "steer"
                 : undefined;
           try {
-            pi.sendUserMessage(cmd.message, {
+            pi.sendUserMessage(content, {
               deliverAs,
               expandPromptTemplates: true,
             });

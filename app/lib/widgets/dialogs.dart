@@ -271,10 +271,10 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
   final _path = TextEditingController();
   final _name = TextEditingController();
   String? _machineId;
-  List<String> _dirs = const [];
+  DirListing _listing = DirListing.empty;
+  String? _homePath;
   bool _loadingDirs = false;
   bool _starting = false;
-  bool _browsing = false;
   String? _error;
 
   List<PairedMachine> get _connectedMachines =>
@@ -288,7 +288,9 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
     final machines = _connectedMachines;
     if (machines.isNotEmpty) {
       _machineId = machines.first.machineId;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _loadDirs());
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _loadDirs(resolveHome: true),
+      );
     }
   }
 
@@ -299,24 +301,35 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
     super.dispose();
   }
 
-  Future<void> _loadDirs({String? path}) async {
+  /// Loads subdirectories for [path].
+  ///
+  /// When [resolveHome] is true (dialog open / machine switch) the daemon is
+  /// asked for its home directory and the Working Directory field is filled
+  /// with that resolved remote path.
+  Future<void> _loadDirs({String? path, bool resolveHome = false}) async {
     final machineId = _machineId;
     if (machineId == null) return;
-    final target = path ?? _path.text.trim();
+    final target = resolveHome ? '' : (path ?? _path.text.trim());
     setState(() {
       _loadingDirs = true;
-      _browsing = true;
       _error = null;
     });
     try {
-      final dirs = await widget.controller.listDirs(
+      final listing = await widget.controller.listDirs(
         machineId,
         path: target.isEmpty ? null : target,
       );
       if (!mounted) return;
       setState(() {
-        _dirs = dirs;
+        _listing = listing;
         _loadingDirs = false;
+        if (resolveHome) {
+          _homePath = listing.path;
+          if (listing.path.isNotEmpty) _path.text = listing.path;
+        } else if (_path.text.trim().isEmpty && listing.path.isNotEmpty) {
+          _path.text = listing.path;
+        }
+        _homePath ??= listing.path;
       });
     } catch (error) {
       if (!mounted) return;
@@ -336,6 +349,22 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
     if (index < 0) return null;
     if (index == 0) return '/';
     return clean.substring(0, index);
+  }
+
+  bool get _canGoUp {
+    final current = _listing.path.trim();
+    if (current.isEmpty) return false;
+    final home = _homePath?.trim();
+    if (home != null && home.isNotEmpty && current == home) return false;
+    return _parentOf(current) != null;
+  }
+
+  void _goUp() {
+    final current = _listing.path.trim();
+    final parent = _parentOf(current);
+    if (parent == null) return;
+    _path.text = parent;
+    _loadDirs(path: parent);
   }
 
   Future<void> _start() async {
@@ -427,115 +456,98 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
                     if (value == null) return;
                     setState(() {
                       _machineId = value;
-                      _dirs = const [];
+                      _listing = DirListing.empty;
+                      _homePath = null;
+                      _path.clear();
                     });
-                    _loadDirs(path: _path.text.trim());
+                    _loadDirs(resolveHome: true);
                   },
                 ),
                 const SizedBox(height: 12),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _path,
-                        decoration: const InputDecoration(
-                          labelText: 'Working directory',
-                          hintText: '/home/you/project',
-                          prefixIcon: Icon(Icons.folder_outlined),
-                          border: OutlineInputBorder(),
+                TextField(
+                  controller: _path,
+                  decoration: const InputDecoration(
+                    labelText: 'Working directory',
+                    hintText: '/home/you/project',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  constraints: const BoxConstraints(maxHeight: 210),
+                  decoration: BoxDecoration(
+                    color: colors.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: colors.outlineVariant),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 6, 6, 2),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _listing.path.trim().isEmpty
+                                    ? 'Home'
+                                    : _listing.path.trim(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall,
+                              ),
+                            ),
+                            if (_canGoUp)
+                              ActionChip(
+                                visualDensity: VisualDensity.compact,
+                                avatar: const Icon(
+                                  Icons.arrow_upward,
+                                  size: 15,
+                                ),
+                                label: const Text('Up'),
+                                onPressed: _loadingDirs ? null : _goUp,
+                              ),
+                            if (_loadingDirs)
+                              const Padding(
+                                padding: EdgeInsets.only(left: 8),
+                                child: SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    IconButton.filledTonal(
-                      tooltip: 'Browse directories',
-                      onPressed: _loadingDirs ? null : () => _loadDirs(),
-                      icon:
-                          _loadingDirs
-                              ? const SizedBox(
-                                width: 18,
-                                height: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                              : const Icon(Icons.folder_open),
-                    ),
-                  ],
-                ),
-                if (_browsing) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    constraints: const BoxConstraints(maxHeight: 190),
-                    decoration: BoxDecoration(
-                      color: colors.surfaceContainerHigh,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(color: colors.outlineVariant),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 6, 6, 2),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: Text(
-                                  _path.text.trim().isEmpty
-                                      ? 'Home'
-                                      : _path.text.trim(),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall,
-                                ),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                tooltip: 'Up one level',
-                                onPressed: () {
-                                  final parent = _parentOf(_path.text.trim());
-                                  if (parent == null) return;
-                                  _path.text = parent;
-                                  _loadDirs(path: parent);
-                                },
-                                icon: const Icon(Icons.arrow_upward, size: 16),
-                              ),
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                tooltip: 'Hide browser',
-                                onPressed:
-                                    () => setState(() => _browsing = false),
-                                icon: const Icon(Icons.expand_less, size: 17),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Flexible(
-                          child:
-                              _dirs.isEmpty
-                                  ? Padding(
-                                    padding: const EdgeInsets.all(14),
-                                    child: Text(
-                                      _loadingDirs
-                                          ? 'Loading directories...'
-                                          : 'No subdirectories.',
-                                      style: theme.textTheme.bodySmall,
-                                    ),
-                                  )
-                                  : ListView.builder(
-                                    shrinkWrap: true,
-                                    itemCount: _dirs.length,
-                                    itemBuilder: (context, index) {
-                                      final dir = _dirs[index];
-                                      final label =
-                                          dir
-                                              .replaceAll('\\', '/')
-                                              .split('/')
-                                              .where((part) => part.isNotEmpty)
-                                              .lastOrNull ??
-                                          dir;
-                                      return ListTile(
+                      Flexible(
+                        child:
+                            _listing.entries.isEmpty
+                                ? Padding(
+                                  padding: const EdgeInsets.all(14),
+                                  child: Text(
+                                    _loadingDirs
+                                        ? 'Loading directories...'
+                                        : 'No subdirectories.',
+                                    style: theme.textTheme.bodySmall,
+                                  ),
+                                )
+                                : ListView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: _listing.entries.length,
+                                  itemBuilder: (context, index) {
+                                    final dir = _listing.entries[index];
+                                    final label =
+                                        dir
+                                            .replaceAll('\\', '/')
+                                            .split('/')
+                                            .where((part) => part.isNotEmpty)
+                                            .lastOrNull ??
+                                        dir;
+                                    return Material(
+                                      type: MaterialType.transparency,
+                                      child: ListTile(
                                         dense: true,
                                         visualDensity: VisualDensity.compact,
                                         leading: const Icon(
@@ -556,14 +568,14 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
                                           _path.text = dir;
                                           _loadDirs(path: dir);
                                         },
-                                      );
-                                    },
-                                  ),
-                        ),
-                      ],
-                    ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   controller: _name,
