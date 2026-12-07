@@ -397,8 +397,14 @@ class _Sidebar extends StatelessWidget {
                 else
                   for (final session in live)
                     _SessionTile(
+                      controller: controller,
                       session: session,
                       onOpen: () => onOpenSession(session),
+                      trailing: _LiveSessionMenuButton(
+                        controller: controller,
+                        session: session,
+                        compact: true,
+                      ),
                     ),
                 const SizedBox(height: 12),
                 _SectionHeader(
@@ -1282,10 +1288,21 @@ class _MachineTile extends StatelessWidget {
 }
 
 class _SessionTile extends StatelessWidget {
-  const _SessionTile({required this.session, required this.onOpen});
+  const _SessionTile({
+    required this.session,
+    required this.onOpen,
+    this.controller,
+    this.trailing,
+  });
 
   final SessionSummary session;
   final VoidCallback onOpen;
+
+  /// Owns the live-session actions offered by [trailing].
+  final MeshController? controller;
+
+  /// Extra control rendered before the chevron (e.g. the live ⋯ menu).
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -1361,6 +1378,7 @@ class _SessionTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 4),
+                if (trailing != null) trailing!,
                 Icon(
                   Icons.chevron_right,
                   size: 17,
@@ -1397,6 +1415,7 @@ class _LiveSessionCard extends StatelessWidget {
         'Waiting for output...';
 
     return Material(
+      key: ValueKey('live-session-card-${session.id}'),
       color: Colors.transparent,
       child: InkWell(
         onTap: onTap,
@@ -1443,6 +1462,11 @@ class _LiveSessionCard extends StatelessWidget {
                   const SizedBox(width: 6),
                   _StatusChip(label: _statusLabel(session), color: color),
                   const Spacer(),
+                  _LiveSessionMenuButton(
+                    controller: controller,
+                    session: session,
+                  ),
+                  const SizedBox(width: 2),
                   Text(
                     _sourceLabel(session.source),
                     style: theme.textTheme.labelSmall?.copyWith(
@@ -1515,6 +1539,113 @@ class _LiveSessionCard extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+enum _LiveSessionMenuAction { rename, moveToSaved }
+
+/// Compact `⋯` overflow menu for a live session card or tile.
+///
+/// Lets a reader rename an idle session or move it to Saved straight from the
+/// Live Wall, without opening the chat first. Works for RPC and TUI sessions.
+class _LiveSessionMenuButton extends StatelessWidget {
+  const _LiveSessionMenuButton({
+    required this.controller,
+    required this.session,
+    this.compact = false,
+  });
+
+  final MeshController controller;
+  final SessionSummary session;
+
+  /// Tight 32px target for the dense sidebar tiles.
+  final bool compact;
+
+  Future<void> _rename(BuildContext context) async {
+    if (!session.isLive) return;
+    final name = await showRenameSessionDialog(
+      context,
+      currentName: session.displayTitle,
+    );
+    if (name == null || !context.mounted) return;
+    if (name == session.name?.trim()) return;
+    controller.renameSession(session.machineId, session.id, name);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Renamed session to "$name"'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _moveToSaved(BuildContext context) {
+    if (!session.isLive) return;
+    controller.stopSession(session.machineId, session.id);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: const ValueKey('move-to-saved-snackbar'),
+          content: const Text('Moving session to Saved...'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final side = compact ? 32.0 : 34.0;
+    return PopupMenuButton<_LiveSessionMenuAction>(
+      key: ValueKey('live-session-menu-${session.id}'),
+      tooltip: 'Session actions',
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 240, maxWidth: 320),
+      onSelected: (action) {
+        switch (action) {
+          case _LiveSessionMenuAction.rename:
+            _rename(context);
+            break;
+          case _LiveSessionMenuAction.moveToSaved:
+            _moveToSaved(context);
+            break;
+        }
+      },
+      itemBuilder:
+          (context) => [
+            PopupMenuItem<_LiveSessionMenuAction>(
+              value: _LiveSessionMenuAction.rename,
+              enabled: session.isLive,
+              child: const Row(
+                children: [
+                  Icon(Icons.drive_file_rename_outline, size: 18),
+                  SizedBox(width: 10),
+                  Flexible(child: Text('Rename')),
+                ],
+              ),
+            ),
+            PopupMenuItem<_LiveSessionMenuAction>(
+              value: _LiveSessionMenuAction.moveToSaved,
+              enabled: session.isLive,
+              child: const Row(
+                children: [
+                  Icon(Icons.bedtime_outlined, size: 18),
+                  SizedBox(width: 10),
+                  Flexible(child: Text('Move to Saved')),
+                ],
+              ),
+            ),
+          ],
+      child: SizedBox(
+        width: side,
+        height: side,
+        child: Icon(
+          Icons.more_horiz,
+          size: compact ? 18 : 20,
+          color: colors.onSurfaceVariant,
         ),
       ),
     );

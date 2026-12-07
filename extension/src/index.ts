@@ -479,6 +479,14 @@ export default function (pi: ExtensionAPI) {
           }
         } else if (kind === "abort") {
           latestCtx.abort();
+        } else if (kind === "shutdown") {
+          // Asked by the daemon ("Move to Saved"): exit gracefully so Pi writes the
+          // session file and the daemon can list it under Saved Sessions.
+          latestCtx.shutdown();
+        } else if (kind === "set_session_name" && typeof cmd.name === "string") {
+          // Renaming from the app must also update Pi's own title, not just the daemon summary.
+          pi.setSessionName(cmd.name);
+          pushState(latestCtx);
         } else if (kind === "set_thinking_level" && typeof cmd.level === "string") {
           // The daemon sends free-form JSON; only hand Pi a level it actually understands.
           if ((THINKING_LEVELS as readonly string[]).includes(cmd.level)) {

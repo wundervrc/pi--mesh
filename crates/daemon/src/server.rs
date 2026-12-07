@@ -593,6 +593,28 @@ async fn handle_client_command(
                 });
             }
         },
+        ClientMessage::RenameSession {
+            request_id,
+            session_id,
+            name,
+        } => match hub.rename_session(&session_id, name).await {
+            Ok(()) => {
+                let _ = out_tx.send(ServerMessage::CommandResult {
+                    request_id,
+                    ok: true,
+                    error: None,
+                    data: None,
+                });
+            }
+            Err(e) => {
+                let _ = out_tx.send(ServerMessage::CommandResult {
+                    request_id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                    data: None,
+                });
+            }
+        },
         ClientMessage::RespondUi {
             request_id,
             session_id,

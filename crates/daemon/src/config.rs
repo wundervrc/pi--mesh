@@ -37,6 +37,13 @@ pub struct DaemonConfig {
     /// list must never be returned as-is over HTTP; use LinkedPeerEntry::public.
     #[serde(default)]
     pub linked_peers: Vec<LinkedPeerEntry>,
+    /// Minutes an idle RPC session may sit untouched before the daemon stops it so
+    /// it falls back into `Saved Sessions`. `0` disables the sweep.
+    #[serde(
+        default = "default_rpc_idle_timeout_minutes",
+        rename = "rpc_idle_timeout_minutes"
+    )]
+    pub rpc_idle_timeout_minutes: u64,
 }
 
 /// Stored form of a linked peer, including the bearer token used to reach it.
@@ -66,6 +73,10 @@ impl LinkedPeerEntry {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_rpc_idle_timeout_minutes() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +172,7 @@ impl DaemonConfig {
             pi_binary: None,
             paired_devices: Vec::new(),
             linked_peers: Vec::new(),
+            rpc_idle_timeout_minutes: default_rpc_idle_timeout_minutes(),
         };
         cfg.save()?;
         cfg.sync_local_token_file()?;

@@ -6,8 +6,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../mesh_controller.dart';
 import '../models.dart';
+import 'dialogs.dart';
 
-enum _PaneMenuAction { copyResume, stopRpc }
+enum _PaneMenuAction { copyResume, rename, moveToSaved }
 
 /// A self-contained live chat pane for one `(machineId, sessionId)` pair.
 class SessionPane extends StatefulWidget {
@@ -284,7 +285,6 @@ class _SessionPaneState extends State<SessionPane> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final working = _isWorking(session);
-    final isRpc = session.source == SessionSource.rpc;
 
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
@@ -370,18 +370,6 @@ class _SessionPaneState extends State<SessionPane> {
                         : null,
               ),
               _PaneIconAction(
-                icon: Icons.power_settings_new_outlined,
-                tooltip: 'Stop RPC',
-                color: colors.error,
-                onPressed:
-                    isRpc
-                        ? () => widget.controller.stopSession(
-                          widget.machineId,
-                          widget.sessionId,
-                        )
-                        : null,
-              ),
-              _PaneIconAction(
                 icon: Icons.close,
                 tooltip: 'Close Pane',
                 onPressed:
@@ -404,7 +392,6 @@ class _SessionPaneState extends State<SessionPane> {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final working = _isWorking(session);
-    final isRpc = session.source == SessionSource.rpc;
     final (statusLabel, statusColor) = _statusInfo(session, colors);
 
     return Container(
@@ -491,11 +478,11 @@ class _SessionPaneState extends State<SessionPane> {
                   case _PaneMenuAction.copyResume:
                     _copyResumeCommand(context, session);
                     break;
-                  case _PaneMenuAction.stopRpc:
-                    widget.controller.stopSession(
-                      widget.machineId,
-                      widget.sessionId,
-                    );
+                  case _PaneMenuAction.rename:
+                    _renameSession(context, session);
+                    break;
+                  case _PaneMenuAction.moveToSaved:
+                    _moveToSaved(context, session);
                     break;
                 }
               },
@@ -512,17 +499,28 @@ class _SessionPaneState extends State<SessionPane> {
                         ],
                       ),
                     ),
-                    if (isRpc)
-                      const PopupMenuItem<_PaneMenuAction>(
-                        value: _PaneMenuAction.stopRpc,
-                        child: Row(
+                    if (session.isLive) ...[
+                      PopupMenuItem<_PaneMenuAction>(
+                        value: _PaneMenuAction.rename,
+                        child: const Row(
                           children: [
-                            Icon(Icons.power_settings_new_outlined, size: 18),
+                            Icon(Icons.drive_file_rename_outline, size: 18),
                             SizedBox(width: 10),
-                            Flexible(child: Text('Stop RPC')),
+                            Flexible(child: Text('Rename session')),
                           ],
                         ),
                       ),
+                      PopupMenuItem<_PaneMenuAction>(
+                        value: _PaneMenuAction.moveToSaved,
+                        child: const Row(
+                          children: [
+                            Icon(Icons.bedtime_outlined, size: 18),
+                            SizedBox(width: 10),
+                            Flexible(child: Text('Move to Saved')),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
             ),
           ),
@@ -787,6 +785,47 @@ class _SessionPaneState extends State<SessionPane> {
     } finally {
       if (mounted) setState(() => _sending = false);
     }
+  }
+
+  /// Opens the rename dialog and dispatches `rename_session` for live
+  /// sessions (both RPC and TUI).
+  Future<void> _renameSession(
+    BuildContext context,
+    SessionSummary session,
+  ) async {
+    if (!session.isLive) return;
+    final messenger = ScaffoldMessenger.of(context);
+    final name = await showRenameSessionDialog(
+      context,
+      currentName: session.displayTitle,
+    );
+    if (name == null || !mounted) return;
+    if (name == session.name?.trim()) return;
+    widget.controller.renameSession(widget.machineId, widget.sessionId, name);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Renamed session to "$name"'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  /// Moves a live session (RPC or TUI) back to Saved.
+  Future<void> _moveToSaved(
+    BuildContext context,
+    SessionSummary session,
+  ) async {
+    if (!session.isLive) return;
+    widget.controller.stopSession(widget.machineId, widget.sessionId);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: const ValueKey('move-to-saved-snackbar'),
+          content: const Text('Moving session to Saved...'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
   }
 
   Future<void> _copyResumeCommand(

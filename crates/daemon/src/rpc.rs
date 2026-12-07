@@ -336,6 +336,14 @@ impl RpcSessionHandle {
         Ok(())
     }
 
+    /// Set Pi's display name for the session so the rename persists in its session file.
+    pub async fn set_session_name(&self, name: String) -> Result<()> {
+        let _ = self
+            .send_command(json!({"type": "set_session_name", "name": name}))
+            .await?;
+        Ok(())
+    }
+
     pub fn respond_ui(&self, response: ExtensionUiResponse) -> Result<()> {
         let mut payload = json!({
             "type": "extension_ui_response",

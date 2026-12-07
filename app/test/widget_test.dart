@@ -271,7 +271,9 @@ void main() {
     await tester.tap(find.byTooltip('More actions'));
     await tester.pumpAndSettle();
     expect(find.text('Copy Terminal Resume Command'), findsOneWidget);
-    expect(find.text('Stop RPC'), findsOneWidget);
+    expect(find.text('Rename session'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsOneWidget);
+    expect(find.text('Stop RPC'), findsNothing);
   });
   test('session titles fall back through name, folder and preview', () {
     SessionSummary build({
@@ -369,6 +371,9 @@ void main() {
       await tester.tap(find.byTooltip('More actions'));
       await tester.pumpAndSettle();
       expect(find.text('Copy Terminal Resume Command'), findsOneWidget);
+      // Saved sessions cannot be renamed or moved back to Saved.
+      expect(find.text('Rename session'), findsNothing);
+      expect(find.text('Move to Saved'), findsNothing);
       expect(find.text('Stop RPC'), findsNothing);
       await tester.tapAt(const Offset(20, 300));
       await tester.pumpAndSettle();
@@ -797,6 +802,276 @@ void main() {
     expect(find.byTooltip('Browse directories'), findsNothing);
     expect(find.byIcon(Icons.folder_open), findsNothing);
   });
+
+  testWidgets('rename dialog prefills, saves and cancels', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    String? result = 'sentinel';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder:
+                (context) => Center(
+                  child: FilledButton(
+                    onPressed: () async {
+                      result = await showRenameSessionDialog(
+                        context,
+                        currentName: 'old-name',
+                      );
+                    },
+                    child: const Text('Open rename'),
+                  ),
+                ),
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Open rename'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'old-name');
+    expect(find.text('Cancel'), findsOneWidget);
+    expect(find.text('Save'), findsOneWidget);
+
+    // Enter submits the trimmed name.
+    await tester.enterText(field, '  new-name  ');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(result, 'new-name');
+    expect(find.text('Rename Session'), findsNothing);
+
+    // The Save button does the same.
+    result = 'sentinel';
+    await tester.tap(find.text('Open rename'));
+    await tester.pumpAndSettle();
+    await tester.enterText(field, 'saved-from-button');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(result, 'saved-from-button');
+
+    // Cancel discards the edit.
+    result = 'sentinel';
+    await tester.tap(find.text('Open rename'));
+    await tester.pumpAndSettle();
+    await tester.enterText(field, 'discarded');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(result, isNull);
+  });
+
+  testWidgets('RPC and TUI chat headers rename and move sessions to Saved', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 'rpc-1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 'tui-1', name: 'beta', source: 'tui', status: 'idle'),
+    ]);
+    controller.openSessionPane('machine-1', 'rpc-1');
+    controller.openSessionPane('machine-1', 'tui-1');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    final sent = <Map<String, dynamic>>[];
+    controller.debugSendObserver = (machineId, payload) {
+      expect(machineId, 'machine-1');
+      sent.add(payload);
+    };
+
+    // The TUI session is active; its menu offers both live-only actions.
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename session'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsOneWidget);
+    await tester.tap(find.text('Move to Saved'));
+    await tester.pumpAndSettle();
+    expect(find.text('Moving session to Saved...'), findsOneWidget);
+    expect(
+      sent,
+      contains(equals({'type': 'stop_session', 'session_id': 'tui-1'})),
+    );
+
+    // Switch to the RPC session: same actions, and Rename dispatches the
+    // rename_session command with the typed name.
+    sent.clear();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('chat-switcher-strip')),
+        matching: find.text('alpha'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename session'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsOneWidget);
+    await tester.tap(find.text('Rename session'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'alpha');
+    await tester.enterText(field, 'alpha-renamed');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.text('Renamed session to "alpha-renamed"'), findsOneWidget);
+    expect(
+      sent,
+      contains(
+        equals({
+          'type': 'rename_session',
+          'session_id': 'rpc-1',
+          'name': 'alpha-renamed',
+        }),
+      ),
+    );
+
+    sent.clear();
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Move to Saved'));
+    await tester.pumpAndSettle();
+    expect(
+      sent,
+      contains(equals({'type': 'stop_session', 'session_id': 'rpc-1'})),
+    );
+  });
+
+  testWidgets('Live Wall cards expose Rename and Move to Saved', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // A paired machine is required for the Live Wall (unlike the sidebar,
+    // tests seed sessions without opening a socket).
+    final controller = _FakeMeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 'rpc-1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 'tui-1', name: 'beta', source: 'tui', status: 'idle'),
+    ]);
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // No chat is open: both actions are reachable straight from the cards.
+    expect(
+      find.byKey(const ValueKey('live-session-menu-rpc-1')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('live-session-menu-tui-1')),
+      findsOneWidget,
+    );
+
+    final sent = <Map<String, dynamic>>[];
+    controller.debugSendObserver = (_, payload) => sent.add(payload);
+
+    await tester.tap(find.byKey(const ValueKey('live-session-menu-rpc-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsOneWidget);
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'alpha');
+    await tester.enterText(field, 'alpha-wall');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(
+      sent,
+      contains(
+        equals({
+          'type': 'rename_session',
+          'session_id': 'rpc-1',
+          'name': 'alpha-wall',
+        }),
+      ),
+    );
+
+    sent.clear();
+    await tester.tap(find.byKey(const ValueKey('live-session-menu-tui-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Move to Saved'));
+    await tester.pumpAndSettle();
+    expect(find.text('Moving session to Saved...'), findsOneWidget);
+    expect(
+      sent,
+      contains(equals({'type': 'stop_session', 'session_id': 'tui-1'})),
+    );
+  });
+
+  testWidgets('wide sidebar live items expose the session action menu', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(1400, 1100);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 'rpc-1', name: 'alpha', source: 'rpc', status: 'idle'),
+      _sessionJson(id: 'saved-1', name: 'notes'),
+    ]);
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    // Only the live sidebar item carries the menu; saved items do not.
+    expect(find.byTooltip('Session actions'), findsOneWidget);
+    await tester.tap(find.byTooltip('Session actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsOneWidget);
+  });
+
+  test(
+    'MeshController dispatches rename_session and stop_session payloads',
+    () {
+      final controller = MeshController();
+      addTearDown(controller.dispose);
+      final sent = <Map<String, dynamic>>[];
+      controller.debugSendObserver = (machineId, payload) {
+        expect(machineId, 'machine-1');
+        sent.add(payload);
+      };
+
+      controller.renameSession('machine-1', 'session-1', 'new name');
+      controller.stopSession('machine-1', 'session-2');
+
+      expect(sent, [
+        {
+          'type': 'rename_session',
+          'session_id': 'session-1',
+          'name': 'new name',
+        },
+        {'type': 'stop_session', 'session_id': 'session-2'},
+      ]);
+    },
+  );
 }
 
 const _onePixelPng =

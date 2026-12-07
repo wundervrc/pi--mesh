@@ -533,7 +533,13 @@ class MeshController extends ChangeNotifier {
     });
   }
 
+  /// Test hook that observes outgoing payloads even without a live socket.
+  @visibleForTesting
+  void Function(String machineId, Map<String, dynamic> payload)?
+  debugSendObserver;
+
   void _send(String machineId, Map<String, dynamic> payload) {
+    debugSendObserver?.call(machineId, payload);
     final conn = _conns[machineId];
     if (conn == null || conn.channel == null) return;
     conn.channel!.sink.add(jsonEncode(payload));
@@ -684,8 +690,21 @@ class MeshController extends ChangeNotifier {
     _send(machineId, {'type': 'abort', 'session_id': sessionId});
   }
 
+  /// Moves a live transaction to Saved.
+  ///
+  /// For a daemon-managed RPC session the daemon stops the child Pi process
+  /// and keeps the transcript on disk; live TUI sessions simply drop back to
+  /// their saved transcript once the Pi TUI detaches.
   void stopSession(String machineId, String sessionId) {
     _send(machineId, {'type': 'stop_session', 'session_id': sessionId});
+  }
+
+  void renameSession(String machineId, String sessionId, String name) {
+    _send(machineId, {
+      'type': 'rename_session',
+      'session_id': sessionId,
+      'name': name,
+    });
   }
 
   void respondUi(

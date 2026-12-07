@@ -164,6 +164,13 @@ pub enum ClientMessage {
         session_id: String,
         response: ExtensionUiResponse,
     },
+    /// Rename a live session (RPC-managed or bridged TUI) so the title changes in Pi too.
+    RenameSession {
+        #[serde(default)]
+        request_id: Option<String>,
+        session_id: String,
+        name: String,
+    },
     ListDirs {
         #[serde(default)]
         request_id: Option<String>,
@@ -295,6 +302,16 @@ pub enum DaemonToTui {
         #[serde(default)]
         request_id: Option<String>,
         level: String,
+    },
+    /// Gracefully quit the Pi TUI; the session moves into `Saved Sessions`.
+    Shutdown {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    SetSessionName {
+        #[serde(default)]
+        request_id: Option<String>,
+        name: String,
     },
 }
 

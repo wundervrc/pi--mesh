@@ -630,6 +630,111 @@ class _NewSessionDialogState extends State<_NewSessionDialog> {
   }
 }
 
+/// Renames a Pi session.
+///
+/// Returns the trimmed new name, or null when the user cancelled (or left the
+/// field blank). [_RenameSessionDialog] dismisses itself with the new name,
+/// so a live TUI or RPC session can be renamed from any surface.
+Future<String?> showRenameSessionDialog(
+  BuildContext context, {
+  required String currentName,
+}) {
+  return showDialog<String>(
+    context: context,
+    builder: (context) => _RenameSessionDialog(currentName: currentName),
+  );
+}
+
+class _RenameSessionDialog extends StatefulWidget {
+  const _RenameSessionDialog({required this.currentName});
+
+  final String currentName;
+
+  @override
+  State<_RenameSessionDialog> createState() => _RenameSessionDialogState();
+}
+
+class _RenameSessionDialogState extends State<_RenameSessionDialog> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.currentName,
+  );
+  late final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    // Prefill and select the old name so typing replaces it outright.
+    _name.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _name.text.length,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  bool get _canSave => _name.text.trim().isNotEmpty;
+
+  void _save() {
+    final name = _name.text.trim();
+    if (name.isEmpty) return;
+    Navigator.of(context).pop(name);
+  }
+
+  void _cancel() => Navigator.of(context).pop();
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: Row(
+        children: [
+          Icon(Icons.drive_file_rename_outline, color: colors.primary),
+          const SizedBox(width: 10),
+          const Flexible(child: Text('Rename Session')),
+        ],
+      ),
+      content: SizedBox(
+        width: 420,
+        child: TextField(
+          key: const ValueKey('rename-session-field'),
+          controller: _name,
+          focusNode: _focus,
+          autofocus: true,
+          textInputAction: TextInputAction.done,
+          onChanged: (_) => setState(() {}),
+          onSubmitted: (_) => _save(),
+          decoration: const InputDecoration(
+            labelText: 'Session name',
+            prefixIcon: Icon(Icons.label_outline),
+            border: OutlineInputBorder(),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('rename-session-cancel'),
+          onPressed: _cancel,
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          key: const ValueKey('rename-session-save'),
+          onPressed: _canSave ? _save : null,
+          icon: const Icon(Icons.check, size: 17),
+          label: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
 /// Broker a mutual link between two already paired machines.
 Future<void> showLinkMachinesDialog(
   BuildContext context,

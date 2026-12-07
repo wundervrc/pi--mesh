@@ -78,6 +78,44 @@ impl Hub {
             }
         });
 
+        // Idle RPC auto-sleep: once a minute, stop RPC sessions that have been Idle
+        // longer than `rpc_idle_timeout_minutes` so they move into `Saved Sessions`.
+        let hub_idle = Arc::clone(&hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let timeout_minutes = hub_idle.config.read().await.rpc_idle_timeout_minutes;
+                if timeout_minutes == 0 {
+                    continue;
+                }
+                let cutoff = Utc::now() - Duration::minutes(timeout_minutes as i64);
+                let stale: Vec<String> = {
+                    let map = hub_idle.rpc_sessions.read().await;
+                    map.values()
+                        .filter(|(_, s)| is_stale_idle(s, cutoff))
+                        .map(|(_, s)| s.id.clone())
+                        .collect()
+                };
+                for id in stale {
+                    // Re-check right before stopping: a prompt may have woken the session.
+                    let summary = hub_idle
+                        .rpc_sessions
+                        .read()
+                        .await
+                        .get(&id)
+                        .map(|(_, s)| s.clone());
+                    if !summary.is_some_and(|s| is_stale_idle(&s, cutoff)) {
+                        continue;
+                    }
+                    if let Some((handle, _)) = hub_idle.rpc_sessions.write().await.remove(&id) {
+                        info!("auto-sleeping idle rpc session {id} after {timeout_minutes} min");
+                        handle.stop().await;
+                        hub_idle.broadcast_sessions().await;
+                    }
+                }
+            }
+        });
+
         hub
     }
 
@@ -254,7 +292,19 @@ impl Hub {
             self.broadcast_sessions().await;
             return Ok(());
         }
-        anyhow::bail!("session `{session_id}` is not a daemon-managed RPC session")
+        // A bridged TUI session can only be stopped by asking Pi to quit gracefully;
+        // it then reappears from disk as a `Saved` session.
+        let asked = if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
+            tui.tx
+                .send(DaemonToTui::Shutdown { request_id: None })
+                .is_ok()
+        } else {
+            false
+        };
+        if asked {
+            return Ok(());
+        }
+        anyhow::bail!("session `{session_id}` is not an active session")
     }
 
     pub async fn get_messages(&self, session_id: &str) -> Result<Vec<Value>> {
@@ -380,6 +430,33 @@ impl Hub {
         anyhow::bail!("session `{session_id}` is not active")
     }
 
+    pub async fn rename_session(&self, session_id: &str, name: String) -> Result<()> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            anyhow::bail!("session name cannot be empty");
+        }
+        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+            handle.set_session_name(name.clone()).await?;
+            if let Some(entry) = self.rpc_sessions.write().await.get_mut(session_id) {
+                entry.1.name = Some(name);
+            }
+            self.broadcast_sessions().await;
+            return Ok(());
+        }
+        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
+            tui.tx
+                .send(DaemonToTui::SetSessionName {
+                    request_id: None,
+                    name: name.clone(),
+                })
+                .map_err(|_| anyhow::anyhow!("TUI session disconnected"))?;
+        } else {
+            anyhow::bail!("session `{session_id}` is not active");
+        }
+        self.update_tui(session_id, |s| s.name = Some(name)).await;
+        Ok(())
+    }
+
     pub async fn respond_ui(&self, session_id: &str, response: ExtensionUiResponse) -> Result<()> {
         if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
             handle.respond_ui(response)?;
@@ -460,6 +537,14 @@ impl Hub {
             self.broadcast_sessions().await;
         }
     }
+}
+
+/// True when an RPC session is idle and has not been touched since `cutoff`.
+fn is_stale_idle(summary: &SessionSummary, cutoff: chrono::DateTime<Utc>) -> bool {
+    summary.status == SessionStatus::Idle
+        && chrono::DateTime::parse_from_rfc3339(&summary.updated_at)
+            .map(|t| t.with_timezone(&Utc) < cutoff)
+            .unwrap_or(false)
 }
 
 fn detect_pi_version(configured: Option<&str>) -> Option<String> {
