@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::config::{DaemonConfig, PendingPairing, random_hex, sessions_dir};
 use crate::rpc::{RpcEvent, RpcSessionHandle};
-use crate::sessions::{read_saved_messages, scan_saved_sessions};
+use crate::sessions::{append_saved_session_name, read_saved_messages, scan_saved_sessions};
 use pi_mesh_proto::{
     DaemonToTui, ExtensionUiResponse, ImageAttachment, MachineInfo, PROTOCOL_VERSION, PairResponse,
     ServerMessage, SessionSource, SessionStatus, SessionSummary,
@@ -450,11 +450,24 @@ impl Hub {
                     name: name.clone(),
                 })
                 .map_err(|_| anyhow::anyhow!("TUI session disconnected"))?;
-        } else {
-            anyhow::bail!("session `{session_id}` is not active");
+            self.update_tui(session_id, |s| s.name = Some(name)).await;
+            return Ok(());
         }
-        self.update_tui(session_id, |s| s.name = Some(name)).await;
-        Ok(())
+        // 3. Saved session on disk: append a `session_info` record so the rename
+        // persists even though no Pi process is running for it.
+        let session_file = self
+            .list_all_sessions()
+            .await
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .and_then(|s| s.session_file);
+        if let Some(sf) = session_file {
+            tokio::task::spawn_blocking(move || append_saved_session_name(Path::new(&sf), &name))
+                .await??;
+            self.broadcast_sessions().await;
+            return Ok(());
+        }
+        anyhow::bail!("session `{session_id}` not found")
     }
 
     pub async fn respond_ui(&self, session_id: &str, response: ExtensionUiResponse) -> Result<()> {

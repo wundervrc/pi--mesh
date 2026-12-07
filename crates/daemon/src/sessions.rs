@@ -1,10 +1,11 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::config::random_hex;
 use pi_mesh_proto::{SessionSource, SessionStatus, SessionSummary};
 
 /// Longest title-style snippet kept from a session's first user message.
@@ -164,6 +165,55 @@ pub fn parse_session_summary(path: &Path, mtime: std::time::SystemTime) -> Resul
     })
 }
 
+/// Append a `session_info` rename record to a saved `.jsonl` session file.
+///
+/// The record chains onto the file's last entry id as its `parentId`, so the
+/// rename is picked up by `parse_session_summary` (and by Pi when resumed)
+/// without the session having to be running.
+pub fn append_saved_session_name(path: &Path, name: &str) -> Result<()> {
+    // The newest entry id becomes the parent of the rename record.
+    let mut parent_id: Option<String> = None;
+    {
+        let file = File::open(path)?;
+        for line_res in BufReader::new(file).lines() {
+            let Ok(line) = line_res else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(id) = val.get("id").and_then(|v| v.as_str()) {
+                parent_id = Some(id.to_string());
+            }
+        }
+    }
+
+    let entry = serde_json::json!({
+        "type": "session_info",
+        "id": random_hex(4),
+        "parentId": parent_id,
+        "timestamp": Utc::now().to_rfc3339(),
+        "name": name,
+    });
+    let mut line = serde_json::to_string(&entry)?;
+    line.push('\n');
+
+    let mut file = OpenOptions::new().read(true).append(true).open(path)?;
+    // Keep the new record on its own line even when the file did not end with LF.
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(line.as_bytes())?;
+    Ok(())
+}
+
 /// Read all conversation messages from a saved `.jsonl` session file (for instant preview before resuming).
 pub fn read_saved_messages(path: &Path) -> Result<Vec<Value>> {
     let file = File::open(path)?;
@@ -231,4 +281,43 @@ fn snippet(s: &str, max: usize) -> String {
     }
     let head: String = single.chars().take(max.saturating_sub(1)).collect();
     format!("{head}\u{2026}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_saved_session_name_updates_summary() {
+        let dir = std::env::temp_dir().join(format!("pi-mesh-rename-test-{}", random_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+
+        let header = serde_json::json!({
+            "type": "session",
+            "id": "root",
+            "cwd": "/tmp",
+            "timestamp": "2024-01-01T00:00:00Z",
+        });
+        let message = serde_json::json!({
+            "type": "message",
+            "id": "m1",
+            "parentId": "root",
+            "message": { "role": "user", "content": "hello" },
+        });
+        {
+            let mut file = File::create(&path).unwrap();
+            writeln!(file, "{header}").unwrap();
+            writeln!(file, "{message}").unwrap();
+        }
+
+        append_saved_session_name(&path, "renamed session").unwrap();
+
+        let summary = parse_session_summary(&path, std::time::SystemTime::now()).unwrap();
+        assert_eq!(summary.id, "root");
+        assert_eq!(summary.name.as_deref(), Some("renamed session"));
+        assert_eq!(summary.message_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

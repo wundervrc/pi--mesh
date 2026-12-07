@@ -499,17 +499,19 @@ class _SessionPaneState extends State<SessionPane> {
                         ],
                       ),
                     ),
-                    if (session.isLive) ...[
-                      PopupMenuItem<_PaneMenuAction>(
-                        value: _PaneMenuAction.rename,
-                        child: const Row(
-                          children: [
-                            Icon(Icons.drive_file_rename_outline, size: 18),
-                            SizedBox(width: 10),
-                            Flexible(child: Text('Rename session')),
-                          ],
-                        ),
+                    // Rename works for every session, saved transcripts
+                    // included; moving to Saved only makes sense while live.
+                    PopupMenuItem<_PaneMenuAction>(
+                      value: _PaneMenuAction.rename,
+                      child: const Row(
+                        children: [
+                          Icon(Icons.drive_file_rename_outline, size: 18),
+                          SizedBox(width: 10),
+                          Flexible(child: Text('Rename session')),
+                        ],
                       ),
+                    ),
+                    if (session.isLive)
                       PopupMenuItem<_PaneMenuAction>(
                         value: _PaneMenuAction.moveToSaved,
                         child: const Row(
@@ -520,7 +522,6 @@ class _SessionPaneState extends State<SessionPane> {
                           ],
                         ),
                       ),
-                    ],
                   ],
             ),
           ),
@@ -787,13 +788,12 @@ class _SessionPaneState extends State<SessionPane> {
     }
   }
 
-  /// Opens the rename dialog and dispatches `rename_session` for live
-  /// sessions (both RPC and TUI).
+  /// Opens the rename dialog and dispatches `rename_session` for any
+  /// session: live RPC/TUI chats and Saved transcripts alike.
   Future<void> _renameSession(
     BuildContext context,
     SessionSummary session,
   ) async {
-    if (!session.isLive) return;
     final messenger = ScaffoldMessenger.of(context);
     final name = await showRenameSessionDialog(
       context,

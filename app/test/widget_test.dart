@@ -371,8 +371,8 @@ void main() {
       await tester.tap(find.byTooltip('More actions'));
       await tester.pumpAndSettle();
       expect(find.text('Copy Terminal Resume Command'), findsOneWidget);
-      // Saved sessions cannot be renamed or moved back to Saved.
-      expect(find.text('Rename session'), findsNothing);
+      // Saved sessions can be renamed, but cannot be moved back to Saved.
+      expect(find.text('Rename session'), findsOneWidget);
       expect(find.text('Move to Saved'), findsNothing);
       expect(find.text('Stop RPC'), findsNothing);
       await tester.tapAt(const Offset(20, 300));
@@ -954,6 +954,109 @@ void main() {
     );
   });
 
+  testWidgets('Saved chat headers rename without offering Move to Saved', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = MeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(
+        id: 'saved-1',
+        name: 'refactor',
+        sessionFile: '/tmp/saved-1.jsonl',
+      ),
+    ]);
+    controller.openSessionPane('machine-1', 'saved-1');
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chats'));
+    await tester.pumpAndSettle();
+
+    final sent = <Map<String, dynamic>>[];
+    controller.debugSendObserver = (_, payload) => sent.add(payload);
+
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename session'), findsOneWidget);
+    // Moving a Saved transcript to Saved is meaningless, so it stays hidden.
+    expect(find.text('Move to Saved'), findsNothing);
+
+    await tester.tap(find.text('Rename session'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'refactor');
+    await tester.enterText(field, 'saved-renamed');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Renamed session to "saved-renamed"'), findsOneWidget);
+    expect(
+      sent,
+      contains(
+        equals({
+          'type': 'rename_session',
+          'session_id': 'saved-1',
+          'name': 'saved-renamed',
+        }),
+      ),
+    );
+  });
+
+  testWidgets('Saved Live Wall tiles rename without offering Move to Saved', (
+    WidgetTester tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final controller = _FakeMeshController();
+    addTearDown(controller.dispose);
+    controller.debugSeedSessions('machine-1', 'workstation', [
+      _sessionJson(id: 'saved-1', name: 'notes'),
+    ]);
+
+    await tester.pumpWidget(PiMeshApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    final menu = find.byKey(const ValueKey('session-menu-saved-1'));
+    expect(menu, findsOneWidget);
+    await tester.tap(menu);
+    await tester.pumpAndSettle();
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsNothing);
+
+    final sent = <Map<String, dynamic>>[];
+    controller.debugSendObserver = (_, payload) => sent.add(payload);
+
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'notes');
+    await tester.enterText(field, 'notes-wall');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    expect(
+      sent,
+      contains(
+        equals({
+          'type': 'rename_session',
+          'session_id': 'saved-1',
+          'name': 'notes-wall',
+        }),
+      ),
+    );
+  });
+
   testWidgets('Live Wall cards expose Rename and Move to Saved', (
     WidgetTester tester,
   ) async {
@@ -975,19 +1078,13 @@ void main() {
     await tester.pumpAndSettle();
 
     // No chat is open: both actions are reachable straight from the cards.
-    expect(
-      find.byKey(const ValueKey('live-session-menu-rpc-1')),
-      findsOneWidget,
-    );
-    expect(
-      find.byKey(const ValueKey('live-session-menu-tui-1')),
-      findsOneWidget,
-    );
+    expect(find.byKey(const ValueKey('session-menu-rpc-1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('session-menu-tui-1')), findsOneWidget);
 
     final sent = <Map<String, dynamic>>[];
     controller.debugSendObserver = (_, payload) => sent.add(payload);
 
-    await tester.tap(find.byKey(const ValueKey('live-session-menu-rpc-1')));
+    await tester.tap(find.byKey(const ValueKey('session-menu-rpc-1')));
     await tester.pumpAndSettle();
     expect(find.text('Rename'), findsOneWidget);
     expect(find.text('Move to Saved'), findsOneWidget);
@@ -1011,7 +1108,7 @@ void main() {
     );
 
     sent.clear();
-    await tester.tap(find.byKey(const ValueKey('live-session-menu-tui-1')));
+    await tester.tap(find.byKey(const ValueKey('session-menu-tui-1')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Move to Saved'));
     await tester.pumpAndSettle();
@@ -1022,7 +1119,7 @@ void main() {
     );
   });
 
-  testWidgets('wide sidebar live items expose the session action menu', (
+  testWidgets('wide sidebar items expose the session action menu', (
     WidgetTester tester,
   ) async {
     tester.view.physicalSize = const Size(1400, 1100);
@@ -1040,9 +1137,37 @@ void main() {
     await tester.pumpWidget(PiMeshApp(controller: controller));
     await tester.pumpAndSettle();
 
-    // Only the live sidebar item carries the menu; saved items do not.
-    expect(find.byTooltip('Session actions'), findsOneWidget);
-    await tester.tap(find.byTooltip('Session actions'));
+    // Both sidebar items carry the menu; Move to Saved stays live-only.
+    expect(find.byTooltip('Session actions'), findsNWidgets(2));
+
+    final sent = <Map<String, dynamic>>[];
+    controller.debugSendObserver = (_, payload) => sent.add(payload);
+
+    await tester.tap(find.byKey(const ValueKey('session-menu-saved-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename'), findsOneWidget);
+    expect(find.text('Move to Saved'), findsNothing);
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+
+    final field = find.byKey(const ValueKey('rename-session-field'));
+    expect(tester.widget<TextField>(field).controller!.text, 'notes');
+    await tester.enterText(field, 'notes-renamed');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(
+      sent,
+      contains(
+        equals({
+          'type': 'rename_session',
+          'session_id': 'saved-1',
+          'name': 'notes-renamed',
+        }),
+      ),
+    );
+
+    // The live item keeps both actions.
+    await tester.tap(find.byKey(const ValueKey('session-menu-rpc-1')));
     await tester.pumpAndSettle();
     expect(find.text('Rename'), findsOneWidget);
     expect(find.text('Move to Saved'), findsOneWidget);

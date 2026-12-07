@@ -400,7 +400,7 @@ class _Sidebar extends StatelessWidget {
                       controller: controller,
                       session: session,
                       onOpen: () => onOpenSession(session),
-                      trailing: _LiveSessionMenuButton(
+                      trailing: _SessionMenuButton(
                         controller: controller,
                         session: session,
                         compact: true,
@@ -430,8 +430,14 @@ class _Sidebar extends StatelessWidget {
                 else
                   for (final session in saved)
                     _SessionTile(
+                      controller: controller,
                       session: session,
                       onOpen: () => onOpenSession(session),
+                      trailing: _SessionMenuButton(
+                        controller: controller,
+                        session: session,
+                        compact: true,
+                      ),
                     ),
               ],
             ),
@@ -827,8 +833,14 @@ class _LiveWallTab extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(bottom: 7),
               child: _SessionTile(
+                controller: controller,
                 session: session,
                 onOpen: () => onOpenSession(session),
+                trailing: _SessionMenuButton(
+                  controller: controller,
+                  session: session,
+                  compact: true,
+                ),
               ),
             ),
       ],
@@ -1298,10 +1310,10 @@ class _SessionTile extends StatelessWidget {
   final SessionSummary session;
   final VoidCallback onOpen;
 
-  /// Owns the live-session actions offered by [trailing].
+  /// Owns the session actions offered by [trailing].
   final MeshController? controller;
 
-  /// Extra control rendered before the chevron (e.g. the live ⋯ menu).
+  /// Extra control rendered before the chevron (e.g. the ⋯ session menu).
   final Widget? trailing;
 
   @override
@@ -1462,10 +1474,7 @@ class _LiveSessionCard extends StatelessWidget {
                   const SizedBox(width: 6),
                   _StatusChip(label: _statusLabel(session), color: color),
                   const Spacer(),
-                  _LiveSessionMenuButton(
-                    controller: controller,
-                    session: session,
-                  ),
+                  _SessionMenuButton(controller: controller, session: session),
                   const SizedBox(width: 2),
                   Text(
                     _sourceLabel(session.source),
@@ -1545,14 +1554,15 @@ class _LiveSessionCard extends StatelessWidget {
   }
 }
 
-enum _LiveSessionMenuAction { rename, moveToSaved }
+enum _SessionMenuAction { rename, moveToSaved }
 
-/// Compact `⋯` overflow menu for a live session card or tile.
+/// Compact `⋯` overflow menu for a session card or tile.
 ///
-/// Lets a reader rename an idle session or move it to Saved straight from the
-/// Live Wall, without opening the chat first. Works for RPC and TUI sessions.
-class _LiveSessionMenuButton extends StatelessWidget {
-  const _LiveSessionMenuButton({
+/// Lets a reader rename a chat straight from a list, without opening it first.
+/// Rename works for Saved transcripts as well as live RPC/TUI sessions, while
+/// Move to Saved is only offered for live ones.
+class _SessionMenuButton extends StatelessWidget {
+  const _SessionMenuButton({
     required this.controller,
     required this.session,
     this.compact = false,
@@ -1565,7 +1575,6 @@ class _LiveSessionMenuButton extends StatelessWidget {
   final bool compact;
 
   Future<void> _rename(BuildContext context) async {
-    if (!session.isLive) return;
     final name = await showRenameSessionDialog(
       context,
       currentName: session.displayTitle,
@@ -1599,26 +1608,25 @@ class _LiveSessionMenuButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final side = compact ? 32.0 : 34.0;
-    return PopupMenuButton<_LiveSessionMenuAction>(
-      key: ValueKey('live-session-menu-${session.id}'),
+    return PopupMenuButton<_SessionMenuAction>(
+      key: ValueKey('session-menu-${session.id}'),
       tooltip: 'Session actions',
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints(minWidth: 240, maxWidth: 320),
       onSelected: (action) {
         switch (action) {
-          case _LiveSessionMenuAction.rename:
+          case _SessionMenuAction.rename:
             _rename(context);
             break;
-          case _LiveSessionMenuAction.moveToSaved:
+          case _SessionMenuAction.moveToSaved:
             _moveToSaved(context);
             break;
         }
       },
       itemBuilder:
           (context) => [
-            PopupMenuItem<_LiveSessionMenuAction>(
-              value: _LiveSessionMenuAction.rename,
-              enabled: session.isLive,
+            PopupMenuItem<_SessionMenuAction>(
+              value: _SessionMenuAction.rename,
               child: const Row(
                 children: [
                   Icon(Icons.drive_file_rename_outline, size: 18),
@@ -1627,17 +1635,17 @@ class _LiveSessionMenuButton extends StatelessWidget {
                 ],
               ),
             ),
-            PopupMenuItem<_LiveSessionMenuAction>(
-              value: _LiveSessionMenuAction.moveToSaved,
-              enabled: session.isLive,
-              child: const Row(
-                children: [
-                  Icon(Icons.bedtime_outlined, size: 18),
-                  SizedBox(width: 10),
-                  Flexible(child: Text('Move to Saved')),
-                ],
+            if (session.isLive)
+              PopupMenuItem<_SessionMenuAction>(
+                value: _SessionMenuAction.moveToSaved,
+                child: const Row(
+                  children: [
+                    Icon(Icons.bedtime_outlined, size: 18),
+                    SizedBox(width: 10),
+                    Flexible(child: Text('Move to Saved')),
+                  ],
+                ),
               ),
-            ),
           ],
       child: SizedBox(
         width: side,
