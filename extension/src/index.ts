@@ -345,6 +345,72 @@ function extractPreview(messages: unknown[]): string | undefined {
   return undefined;
 }
 
+/**
+ * Strip `partial` (the whole assistant message so far) from a streaming event so each token
+ * costs O(delta) on the wire instead of O(message). Clients rebuild text from `delta` and get
+ * the final message from `message_end`. `toolcall_start` carries no id or name of its own, so
+ * lift them from the partial's tool call block.
+ */
+export function streamDelta(event: object): Record<string, unknown> {
+  const { partial, ...rest } = event as Record<string, unknown> & {
+    partial?: { content?: Array<{ type?: string; id?: unknown; name?: unknown }> };
+  };
+  if (rest.type === "toolcall_start" && typeof rest.contentIndex === "number") {
+    const block = partial?.content?.[rest.contentIndex];
+    if (block?.type === "toolCall") {
+      if (typeof block.id === "string") rest.id = block.id;
+      if (typeof block.name === "string") rest.toolName = block.name;
+    }
+  }
+  return rest;
+}
+
+interface BranchStats {
+  sessionId: string;
+  leafId: string | null;
+  messageCount: number;
+  lastPreview: string | undefined;
+}
+
+/**
+ * message_count and last_preview for the current branch, as extractMessages/extractPreview
+ * would compute them, but walking only the entries appended since `cached`. Session entries
+ * are append-only, so if the previous leaf is an ancestor of the current one the old counts
+ * still hold; otherwise (branch switch, new session) the walk reaches the root and recounts.
+ */
+export function branchStats(ctx: ExtensionContext, cached: BranchStats | null): BranchStats {
+  const sm = ctx.sessionManager;
+  const sessionId = sm.getSessionId();
+  const leafId = sm.getLeafId();
+  const base = cached && cached.sessionId === sessionId ? cached : null;
+  if (base && base.leafId === leafId) return base;
+  const fresh: unknown[] = [];
+  let id = leafId;
+  let reachedBase = false;
+  while (id) {
+    if (base && id === base.leafId) {
+      reachedBase = true;
+      break;
+    }
+    const entry = sm.getEntry(id);
+    if (!entry) break;
+    if (entry.type === "message" && "message" in entry) {
+      const msg = (entry as { message?: { role?: string } }).message;
+      if (msg && msg.role && msg.role !== "system") fresh.push(msg);
+    }
+    id = entry.parentId;
+  }
+  // A walk that ended at the root counts as reaching an empty base.
+  if (!id && base && base.leafId === null) reachedBase = true;
+  fresh.reverse();
+  return {
+    sessionId,
+    leafId,
+    messageCount: (reachedBase ? base!.messageCount : 0) + fresh.length,
+    lastPreview: extractPreview(fresh) ?? (reachedBase ? base!.lastPreview : undefined),
+  };
+}
+
 export default function (pi: ExtensionAPI) {
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -362,8 +428,20 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  let stats: BranchStats | null = null;
+  const currentStats = (ctx: ExtensionContext): Pick<BranchStats, "messageCount" | "lastPreview"> => {
+    try {
+      stats = branchStats(ctx, stats);
+      return stats;
+    } catch {
+      // Same fallback extractMessages used: report an empty branch rather than throw.
+      stats = null;
+      return { messageCount: 0, lastPreview: undefined };
+    }
+  };
+
   const pushState = (ctx: ExtensionContext) => {
-    const msgs = extractMessages(ctx);
+    const { messageCount, lastPreview } = currentStats(ctx);
     sendJson({
       type: "state_update",
       session_file: ctx.sessionManager.getSessionFile() ?? null,
@@ -371,8 +449,8 @@ export default function (pi: ExtensionAPI) {
       model: ctx.model?.id ?? null,
       thinking_level: pi.getThinkingLevel(),
       is_streaming: isStreaming,
-      message_count: msgs.length,
-      last_preview: extractPreview(msgs) ?? null,
+      message_count: messageCount,
+      last_preview: lastPreview ?? null,
       pending_dialog: null,
     });
   };
@@ -402,7 +480,7 @@ export default function (pi: ExtensionAPI) {
 
       socket.addEventListener("open", () => {
         if (!latestCtx) return;
-        const msgs = extractMessages(latestCtx);
+        const { messageCount, lastPreview } = currentStats(latestCtx);
         sendJson({
           type: "register",
           session_id: latestCtx.sessionManager.getSessionId(),
@@ -412,8 +490,8 @@ export default function (pi: ExtensionAPI) {
           model: latestCtx.model?.id ?? null,
           thinking_level: pi.getThinkingLevel(),
           is_streaming: isStreaming,
-          message_count: msgs.length,
-          last_preview: extractPreview(msgs) ?? null,
+          message_count: messageCount,
+          last_preview: lastPreview ?? null,
         });
       });
 
@@ -554,7 +632,7 @@ export default function (pi: ExtensionAPI) {
       type: "event",
       event: {
         type: "message_update",
-        assistantMessageEvent: event.assistantMessageEvent,
+        assistantMessageEvent: streamDelta(event.assistantMessageEvent),
       },
     });
   });
