@@ -143,35 +143,28 @@ fn proxies_to(proxy: &str, port: u16) -> bool {
         || proxy == port.to_string()
 }
 
-/// One Serve web listener whose root handler forwards to a given loopback port.
+/// One Serve web handler that forwards to a given loopback port.
 #[derive(Debug, PartialEq, Eq)]
 struct ServeEntry {
     host: String,
     port: String,
     https: bool,
+    /// Mount path of the handler on that listener, such as `/`.
+    path: String,
 }
 
-/// Every Serve web listener whose `/` handler proxies to `port`.
-fn serve_entries_for(status: &Value, port: u16) -> Vec<ServeEntry> {
+/// Every Serve web handler (any mount path) that proxies to `port`.
+fn serve_handlers_for(status: &Value, port: u16) -> Vec<ServeEntry> {
     let Some(web) = status.get("Web").and_then(|w| w.as_object()) else {
         return Vec::new();
     };
     let tcp = status.get("TCP").and_then(|v| v.as_object());
     let mut out = Vec::new();
     for (host_port, cfg) in web {
-        // A listener with another kind of root handler (or none) is simply not ours.
-        let Some(proxy) = cfg
-            .get("Handlers")
-            .and_then(|h| h.get("/"))
-            .and_then(|r| r.get("Proxy"))
-            .and_then(|p| p.as_str())
-        else {
+        let Some((host, p)) = host_port.rsplit_once(':') else {
             continue;
         };
-        if !proxies_to(proxy, port) {
-            continue;
-        }
-        let Some((host, p)) = host_port.rsplit_once(':') else {
+        let Some(handlers) = cfg.get("Handlers").and_then(|h| h.as_object()) else {
             continue;
         };
         let https = tcp
@@ -179,14 +172,48 @@ fn serve_entries_for(status: &Value, port: u16) -> Vec<ServeEntry> {
             .and_then(|entry| entry.get("HTTPS"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        out.push(ServeEntry {
-            host: host.to_string(),
-            port: p.to_string(),
-            https,
-        });
+        for (path, handler) in handlers {
+            // Handlers of another kind (files, text) are never ours.
+            let Some(proxy) = handler.get("Proxy").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            if !proxies_to(proxy, port) {
+                continue;
+            }
+            out.push(ServeEntry {
+                host: host.to_string(),
+                port: p.to_string(),
+                https,
+                path: path.clone(),
+            });
+        }
     }
-    out.sort_by(|a, b| a.port.cmp(&b.port));
+    out.sort_by(|a, b| (&a.port, &a.path).cmp(&(&b.port, &b.path)));
     out
+}
+
+/// Every Serve web listener whose `/` handler proxies to `port`.
+fn serve_entries_for(status: &Value, port: u16) -> Vec<ServeEntry> {
+    serve_handlers_for(status, port)
+        .into_iter()
+        .filter(|e| e.path == "/")
+        .collect()
+}
+
+/// Arguments that turn off just this handler. `--set-path` keeps any other
+/// handler on the same listener; a bare `--https=<p> off` drops all of them.
+fn serve_off_args(entry: &ServeEntry) -> Vec<String> {
+    let listener = if entry.https {
+        format!("--https={}", entry.port)
+    } else {
+        format!("--http={}", entry.port)
+    };
+    vec![
+        "serve".to_string(),
+        listener,
+        format!("--set-path={}", entry.path),
+        "off".to_string(),
+    ]
 }
 
 fn find_existing_serve_url(status: &Value, port: u16) -> Option<String> {
@@ -202,9 +229,10 @@ fn find_existing_serve_url(status: &Value, port: u16) -> Option<String> {
         })
 }
 
-/// Turn off every Serve listener that forwards to one of `ports`, so nothing keeps
+/// Turn off every Serve handler that forwards to one of `ports`, so nothing keeps
 /// publishing a loopback port the daemon no longer owns (or should not expose).
-/// Returns the listeners that were removed, as `<host>:<port>`.
+/// Other handlers on the same listener are left alone.
+/// Returns the handlers that were removed, as `<host>:<port><path>`.
 pub fn remove_tailscale_serve(ports: &[u16]) -> Result<Vec<String>> {
     let Some(bin) = find_tailscale_bin() else {
         return Ok(Vec::new());
@@ -224,21 +252,18 @@ pub fn remove_tailscale_serve(ports: &[u16]) -> Result<Vec<String>> {
 
     let mut removed = Vec::new();
     for &port in ports {
-        for entry in serve_entries_for(&status, port) {
-            let flag = if entry.https {
-                format!("--https={}", entry.port)
-            } else {
-                format!("--http={}", entry.port)
-            };
+        for entry in serve_handlers_for(&status, port) {
+            let args = serve_off_args(&entry);
+            let shown = args.join(" ");
             let res = Command::new(&bin)
-                .args(["serve", &flag, "off"])
+                .args(&args)
                 .output()
-                .with_context(|| format!("failed invoking {bin} serve {flag} off"))?;
+                .with_context(|| format!("failed invoking {bin} {shown}"))?;
             if !res.status.success() {
                 let stderr = String::from_utf8_lossy(&res.stderr);
-                anyhow::bail!("tailscale serve {flag} off failed: {}", stderr.trim());
+                anyhow::bail!("tailscale {shown} failed: {}", stderr.trim());
             }
-            removed.push(format!("{}:{}", entry.host, entry.port));
+            removed.push(format!("{}:{}{}", entry.host, entry.port, entry.path));
         }
     }
     Ok(removed)
@@ -281,6 +306,7 @@ mod tests {
                 host: "host.tailnet.ts.net".into(),
                 port: "443".into(),
                 https: true,
+                path: "/".into(),
             }]
         );
         assert!(serve_entries_for(&status(), 7891).is_empty());
@@ -297,5 +323,42 @@ mod tests {
             find_existing_serve_url(&s, 7892).as_deref(),
             Some("https://h.ts.net:8443")
         );
+    }
+
+    #[test]
+    fn removal_targets_only_our_handlers_by_path() {
+        let s = json!({
+            "TCP": { "443": { "HTTPS": true }, "80": { "HTTP": true } },
+            "Web": {
+                "h.ts.net:443": { "Handlers": {
+                    "/": { "Proxy": "http://127.0.0.1:7891" },
+                    "/grafana": { "Proxy": "http://127.0.0.1:3000" },
+                    "/pi": { "Proxy": "7891" },
+                    "/docs": { "Path": "/srv/docs" }
+                } },
+                "h.ts.net:80": { "Handlers": { "/": { "Proxy": "http://localhost:7891" } } }
+            }
+        });
+        let entries = serve_handlers_for(&s, 7891);
+        let args: Vec<String> = entries
+            .iter()
+            .map(|e| serve_off_args(e).join(" "))
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "serve --https=443 --set-path=/ off",
+                "serve --https=443 --set-path=/pi off",
+                "serve --http=80 --set-path=/ off",
+            ]
+        );
+        // The other app's handler is never a removal target.
+        assert!(
+            serve_handlers_for(&s, 3000)
+                .iter()
+                .all(|e| e.path == "/grafana")
+        );
+        // Only root handlers count as the daemon's published URL.
+        assert_eq!(serve_entries_for(&s, 7891).len(), 2);
     }
 }

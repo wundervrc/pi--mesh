@@ -189,6 +189,8 @@ async fn run_setup(port: Option<u16>) -> Result<()> {
 async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
     let cfg = DaemonConfig::load_or_create(port)?;
     let bind_port = cfg.port;
+    // Record the port this daemon binds so CLI commands and the Pi extension find it.
+    cfg.sync_local_token_file()?;
     let use_tailscale = !no_tailscale && cfg.use_tailscale_serve;
 
     // Strictly bind to loopback so nothing is ever exposed on LAN.
@@ -200,6 +202,11 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
     // Tailscale Serve gets its own loopback listener that only carries the device
     // endpoints. Serve connects from 127.0.0.1, so a separate port is the only
     // reliable way to keep `/tui` and `/api/local/*` off the tailnet.
+    // Older versions forwarded Serve straight to the local port. Drop that route
+    // on every start, even with Serve disabled, so `/tui` and `/api/local/*`
+    // never stay on the tailnet. Without tailscale installed this is a no-op.
+    unpublish_local_port(bind_port);
+
     let mut tailnet_listener = None;
     let mut ts_url = None;
     if use_tailscale {
@@ -220,7 +227,7 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
             }
             None => warn!("no tailnet port available above {bind_port}; Tailscale Serve stays off"),
         }
-        ts_url = configure_tailscale_serve(bind_port, bound_port);
+        ts_url = bound_port.and_then(configure_tailscale_serve);
     }
 
     let hub = Hub::new(cfg, ts_url.clone());
@@ -247,9 +254,9 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
     Ok(())
 }
 
-/// Point Tailscale Serve at the tailnet listener and make sure the local port is
-/// never published (older versions forwarded Serve straight to it).
-fn configure_tailscale_serve(local_port: u16, tailnet_port: Option<u16>) -> Option<String> {
+/// Stop Tailscale Serve from forwarding to the local port (with `/tui` and
+/// `/api/local/*`).
+fn unpublish_local_port(local_port: u16) {
     match tailscale::remove_tailscale_serve(&[local_port]) {
         Ok(removed) if !removed.is_empty() => info!(
             "stopped publishing local port {local_port} through Tailscale Serve ({})",
@@ -260,8 +267,11 @@ fn configure_tailscale_serve(local_port: u16, tailnet_port: Option<u16>) -> Opti
             warn!("could not check whether Tailscale Serve publishes local port {local_port}: {e}")
         }
     }
-    let tp = tailnet_port?;
-    match tailscale::ensure_tailscale_serve(tp) {
+}
+
+/// Point Tailscale Serve at the device-only tailnet listener.
+fn configure_tailscale_serve(tailnet_port: u16) -> Option<String> {
+    match tailscale::ensure_tailscale_serve(tailnet_port) {
         Ok(url) => url,
         Err(e) => {
             warn!("Tailscale Serve setup skipped: {e}");
@@ -291,7 +301,7 @@ fn run_uninstall_service() -> Result<()> {
         Err(e) => {
             println!("Could not remove Tailscale Serve automatically: {e}");
             println!(
-                "Check `tailscale serve status` and turn off any listener forwarding to 127.0.0.1:{}, for example `tailscale serve --https=443 off`.",
+                "Check `tailscale serve status` and turn off any listener forwarding to 127.0.0.1:{}, for example `tailscale serve --https=443 --set-path=/ off`.",
                 ports
                     .iter()
                     .map(u16::to_string)
@@ -305,7 +315,7 @@ fn run_uninstall_service() -> Result<()> {
 
 async fn run_pair(port: Option<u16>) -> Result<()> {
     let cfg = DaemonConfig::load_or_create(port)?;
-    let p = cfg.port;
+    let p = port.unwrap_or_else(|| cfg.daemon_port());
     let url = format!("http://127.0.0.1:{p}/api/local/pair-code");
 
     // Minimal HTTP POST over TCP without pulling reqwest into daemon.
@@ -443,7 +453,7 @@ fn hex_val(b: u8) -> Option<u8> {
 async fn run_link(input: &str, code: Option<&str>) -> Result<()> {
     let cfg = DaemonConfig::load_or_create(None)?;
     let (url, code) = parse_pair_target(input, code)?;
-    let endpoint = format!("http://127.0.0.1:{}/api/peers/link", cfg.port);
+    let endpoint = format!("http://127.0.0.1:{}/api/peers/link", cfg.daemon_port());
 
     let resp = reqwest::Client::new()
         .post(&endpoint)
@@ -482,7 +492,7 @@ async fn run_link(input: &str, code: Option<&str>) -> Result<()> {
 
 async fn run_peers() -> Result<()> {
     let cfg = DaemonConfig::load_or_create(None)?;
-    let endpoint = format!("http://127.0.0.1:{}/api/peers", cfg.port);
+    let endpoint = format!("http://127.0.0.1:{}/api/peers", cfg.daemon_port());
 
     let remote = reqwest::Client::new()
         .get(&endpoint)
@@ -536,7 +546,7 @@ async fn run_revoke(device_id: &str) -> Result<()> {
     let mut cfg = DaemonConfig::load_or_create(None)?;
     let endpoint = format!(
         "http://127.0.0.1:{}/api/local/devices/{}",
-        cfg.port,
+        cfg.daemon_port(),
         percent_encode_path(device_id)
     );
     let resp = reqwest::Client::builder()
@@ -577,9 +587,13 @@ async fn run_revoke(device_id: &str) -> Result<()> {
             }
         }
         Err(e) if e.is_connect() => {
-            // No daemon running, so the file is the only copy of the config.
+            // No daemon answered, so the file is most likely the only copy of the
+            // config. A daemon we could not find would undo the edit on its next
+            // save, so say so.
             if cfg.revoke_device(device_id)? {
-                println!("Revoked device {device_id}");
+                println!(
+                    "Revoked device {device_id} in config.json (no daemon answered at {endpoint}). If pi-mesh-daemon is running, restart it now so the device is locked out."
+                );
             } else {
                 println!("Device {device_id} not found");
             }

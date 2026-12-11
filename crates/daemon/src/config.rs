@@ -118,6 +118,22 @@ pub fn local_token_path() -> PathBuf {
     mesh_dir().join("agent-token")
 }
 
+/// `(port, token)` from an agent-token file, if it parses.
+fn read_token_file(path: &Path) -> Option<(u16, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let port = u16::try_from(v.get("port")?.as_u64()?).ok()?;
+    let token = v.get("token")?.as_str()?.to_string();
+    Some((port, token))
+}
+
+/// The port in the agent-token file at `path`, when its token is `token`.
+fn daemon_port_from(path: &Path, token: &str) -> Option<u16> {
+    read_token_file(path)
+        .filter(|(_, t)| t == token)
+        .map(|(p, _)| p)
+}
+
 pub fn sessions_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("PI_CODING_AGENT_SESSION_DIR") {
         if !custom.trim().is_empty() {
@@ -205,10 +221,16 @@ impl DaemonConfig {
                 .with_context(|| format!("failed reading {}", path.display()))?;
             let mut cfg: DaemonConfig = serde_json::from_str(&raw)
                 .with_context(|| format!("failed parsing {}", path.display()))?;
+            // The token file carries the port the running daemon bound. A plain
+            // CLI command (no port given) must not reset it to config.json's
+            // port, or it hides a daemon started with `--port`.
+            let file_token = read_token_file(&local_token_path()).map(|(_, t)| t);
             if let Some(p) = port_override {
                 cfg.port = p;
+                cfg.sync_local_token_file()?;
+            } else if file_token.as_deref() != Some(cfg.local_agent_token.as_str()) {
+                cfg.sync_local_token_file()?;
             }
-            cfg.sync_local_token_file()?;
             return Ok(cfg);
         }
 
@@ -255,6 +277,13 @@ impl DaemonConfig {
             "token": self.local_agent_token,
         });
         write_restricted(&local_token_path(), &serde_json::to_string_pretty(&meta)?)
+    }
+
+    /// Port of the running daemon as it recorded it in the agent-token file,
+    /// falling back to `port` when the file is missing or belongs to another
+    /// config. The daemon may run with `--port` while config.json keeps another.
+    pub fn daemon_port(&self) -> u16 {
+        daemon_port_from(&local_token_path(), &self.local_agent_token).unwrap_or(self.port)
     }
 
     pub fn verify_device_token(&self, token: &str) -> Option<&PairedDevice> {
@@ -427,5 +456,23 @@ mod tests {
         cfg.tailnet_port = None;
         cfg.port = u16::MAX;
         assert_eq!(cfg.tailnet_port(), None);
+    }
+
+    #[test]
+    fn daemon_port_comes_from_a_matching_token_file() {
+        let dir = std::env::temp_dir().join(format!("pi-mesh-port-test-{}", random_hex(8)));
+        let path = dir.join("agent-token");
+        assert_eq!(daemon_port_from(&path, "tok"), None);
+
+        write_restricted(&path, r#"{"port": 9123, "token": "tok"}"#).unwrap();
+        assert_eq!(daemon_port_from(&path, "tok"), Some(9123));
+        // A file written for another config is not trusted.
+        assert_eq!(daemon_port_from(&path, "other"), None);
+
+        write_restricted(&path, r#"{"port": 70000, "token": "tok"}"#).unwrap();
+        assert_eq!(daemon_port_from(&path, "tok"), None);
+        write_restricted(&path, "not json").unwrap();
+        assert_eq!(daemon_port_from(&path, "tok"), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
