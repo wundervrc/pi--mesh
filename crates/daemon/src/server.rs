@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, warn};
 
@@ -43,6 +43,10 @@ pub fn build_router(hub: Arc<Hub>) -> Router {
         .route("/api/pair", post(pair_device))
         .route("/api/local/pair-code", post(local_create_pair_code))
         .route("/api/pair-code", post(create_pair_code))
+        .route(
+            "/api/local/devices/{device_id}",
+            delete(local_revoke_device),
+        )
         .route("/api/peers", get(list_peers))
         .route("/api/peers/link", post(link_peer))
         .route("/api/peers/{machine_id}", delete(remove_peer))
@@ -100,10 +104,7 @@ async fn local_create_pair_code(
     let qr = serde_json::to_string(&payload)
         .ok()
         .and_then(|payload_json| render_pair_qr(&payload_json));
-    let link = format!(
-        "pimesh://pair?url={url}&code={code}&host={}",
-        info.hostname
-    );
+    let link = format!("pimesh://pair?url={url}&code={code}&host={}", info.hostname);
     (
         StatusCode::OK,
         Json(json!({
@@ -117,6 +118,41 @@ async fn local_create_pair_code(
         })),
     )
         .into_response()
+}
+
+/// Revoke a paired device in the running daemon. Local-token only, used by
+/// `pi-mesh-daemon revoke` so the in-memory config (which the daemon authenticates
+/// against and later saves) is the one that changes.
+async fn local_revoke_device(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    Path(device_id): Path<String>,
+) -> impl IntoResponse {
+    let token = extract_bearer(&headers);
+    let expected = hub.config.read().await.local_agent_token.clone();
+    if token.as_deref() != Some(expected.as_str()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid local agent token" })),
+        )
+            .into_response();
+    }
+    match hub.revoke_device(&device_id).await {
+        Ok(true) => {
+            info!("revoked device {device_id}");
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "device not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 /// Render a pairing payload as Unicode QR blocks. Dark modules become light glyphs so
@@ -338,7 +374,17 @@ async fn client_ws_upgrade(
     if !is_authorized_client(&hub, token.as_deref()).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
-    ws.on_upgrade(move |socket| handle_client_ws(socket, hub))
+    // Remember which device owns this socket so a revoke can close it.
+    let device_id = match token.as_deref() {
+        Some(t) => hub
+            .config
+            .read()
+            .await
+            .verify_device_token(t)
+            .map(|d| d.device_id.clone()),
+        None => None,
+    };
+    ws.on_upgrade(move |socket| handle_client_ws(socket, hub, device_id))
 }
 
 async fn tui_ws_upgrade(
@@ -369,7 +415,9 @@ async fn is_authorized_client(hub: &Hub, token: Option<&str>) -> bool {
     cfg.verify_device_token(t).is_some() || cfg.local_agent_token == t
 }
 
-async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>) {
+async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>, device_id: Option<String>) {
+    // Subscribe before anything else so a revoke racing the hello is not missed.
+    let mut revoked_rx = hub.revoked_tx.subscribe();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
 
@@ -381,15 +429,10 @@ async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>) {
     let _ = out_tx.send(hello);
 
     // Subscribe to hub broadcast channel.
-    let mut bcast_rx = hub.broadcast_tx.subscribe();
+    let bcast_rx = hub.broadcast_tx.subscribe();
     let out_tx_bcast = out_tx.clone();
-    let bcast_task = tokio::spawn(async move {
-        while let Ok(msg) = bcast_rx.recv().await {
-            if out_tx_bcast.send(msg).is_err() {
-                break;
-            }
-        }
-    });
+    let hub_bcast = Arc::clone(&hub);
+    let bcast_task = tokio::spawn(forward_broadcasts(bcast_rx, out_tx_bcast, hub_bcast));
 
     // Forward outgoing messages to WebSocket.
     let send_task = tokio::spawn(async move {
@@ -403,7 +446,43 @@ async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>) {
         }
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    let mut watch_revokes = device_id.is_some();
+    loop {
+        let frame = tokio::select! {
+            frame = ws_rx.next() => frame,
+            revoked = revoked_rx.recv(), if watch_revokes => {
+                match revoked {
+                    Ok(id) if Some(&id) == device_id.as_ref() => {
+                        info!("closing websocket of revoked device {id}");
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Missed revocations: re-check that this device still exists.
+                        let still_paired = match device_id.as_deref() {
+                            Some(id) => hub
+                                .config
+                                .read()
+                                .await
+                                .paired_devices
+                                .iter()
+                                .any(|d| d.device_id == id),
+                            None => true,
+                        };
+                        if !still_paired {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        watch_revokes = false;
+                        continue;
+                    }
+                }
+            }
+        };
+        let Some(Ok(frame)) = frame else {
+            break;
+        };
         match frame {
             Message::Text(text) => {
                 let Ok(cmd) = serde_json::from_str::<ClientMessage>(&text) else {
@@ -424,6 +503,31 @@ async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>) {
 
     bcast_task.abort();
     send_task.abort();
+}
+
+/// Copy hub broadcasts to one client. A slow client that falls behind the
+/// broadcast buffer gets a fresh session list instead of being silently dropped;
+/// only a closed channel (hub gone) or a closed client ends the loop.
+async fn forward_broadcasts(
+    mut bcast_rx: broadcast::Receiver<ServerMessage>,
+    out_tx: mpsc::UnboundedSender<ServerMessage>,
+    hub: Arc<Hub>,
+) {
+    loop {
+        let msg = match bcast_rx.recv().await {
+            Ok(msg) => msg,
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                warn!("websocket client lagged, skipped {skipped} events; resyncing sessions");
+                ServerMessage::SessionsUpdated {
+                    sessions: hub.list_all_sessions().await,
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        if out_tx.send(msg).is_err() {
+            break;
+        }
+    }
 }
 
 async fn handle_client_command(
@@ -704,9 +808,7 @@ async fn handle_tui_ws(socket: WebSocket, hub: Arc<Hub>) {
                         last_preview,
                     } => {
                         // The bridge sends Pi's current title; blank titles fall back to the folder.
-                        let name = name
-                            .map(|n| n.trim().to_string())
-                            .filter(|n| !n.is_empty());
+                        let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
                         let summary = SessionSummary {
                             id: session_id.clone(),
                             session_file,
@@ -746,9 +848,8 @@ async fn handle_tui_ws(socket: WebSocket, hub: Arc<Hub>) {
                                 }
                                 // Every state_update carries the full title, so a rename (or a
                                 // clear) must always replace the stored one instead of going stale.
-                                s.name = name
-                                    .map(|n| n.trim().to_string())
-                                    .filter(|n| !n.is_empty());
+                                s.name =
+                                    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
                                 if model.is_some() {
                                     s.model = model;
                                 }
@@ -797,4 +898,46 @@ async fn handle_tui_ws(socket: WebSocket, hub: Arc<Hub>) {
         hub.unregister_tui(&sid).await;
     }
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::tests::{scratch_dir, test_hub};
+
+    #[tokio::test]
+    async fn lagged_client_is_resynced_not_dropped() {
+        let dir = scratch_dir("lagged");
+        let hub = test_hub(&dir, None);
+        let (btx, brx) = broadcast::channel::<ServerMessage>(2);
+        // Overflow the receiver before it reads anything.
+        for _ in 0..5 {
+            btx.send(ServerMessage::Pong).unwrap();
+        }
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(forward_broadcasts(brx, out_tx, Arc::clone(&hub)));
+
+        let timeout = std::time::Duration::from_secs(5);
+        let first = tokio::time::timeout(timeout, out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, ServerMessage::SessionsUpdated { .. }));
+
+        // Still forwarding after the lag.
+        btx.send(ServerMessage::Pong).unwrap();
+        let mut saw_more = false;
+        while let Ok(Some(msg)) = tokio::time::timeout(timeout, out_rx.recv()).await {
+            if matches!(msg, ServerMessage::Pong) {
+                saw_more = true;
+                break;
+            }
+        }
+        assert!(saw_more);
+
+        // Closing the channel ends the task.
+        drop(btx);
+        tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

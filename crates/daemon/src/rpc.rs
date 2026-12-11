@@ -366,7 +366,8 @@ impl RpcSessionHandle {
     }
 
     pub async fn stop(&self) {
-        if let Some(mut child) = self.child.lock().await.take() {
+        let child = self.child.lock().await.take();
+        if let Some(mut child) = child {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await;
         }

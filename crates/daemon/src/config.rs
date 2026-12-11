@@ -44,6 +44,10 @@ pub struct DaemonConfig {
         rename = "rpc_idle_timeout_minutes"
     )]
     pub rpc_idle_timeout_minutes: u64,
+    /// Where `save()` writes. `None` means the default `config_path()`; tests point
+    /// it at a scratch file so they never touch the real config.
+    #[serde(skip)]
+    pub save_path: Option<PathBuf>,
 }
 
 /// Stored form of a linked peer, including the bearer token used to reach it.
@@ -130,17 +134,62 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn write_restricted(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// Write `content` to `path` atomically with owner-only permissions.
+///
+/// The data goes to a temp file in the same directory that is created with mode
+/// 0600 from the start (so it is never world-readable), is fsynced, and then
+/// renamed over the target. A crash mid-write leaves the old file intact.
+pub(crate) fn write_restricted(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
+        if let Some(grandparent) = parent.parent() {
+            fs::create_dir_all(grandparent)?;
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    fs::write(path, content)?;
+
+    let file_name = path
+        .file_name()
+        .context("config path has no file name")?
+        .to_string_lossy();
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", random_hex(6)));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(())
+    let result = (|| -> Result<()> {
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("failed creating {}", tmp.display()))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path).with_context(|| format!("failed replacing {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 impl DaemonConfig {
@@ -173,6 +222,7 @@ impl DaemonConfig {
             paired_devices: Vec::new(),
             linked_peers: Vec::new(),
             rpc_idle_timeout_minutes: default_rpc_idle_timeout_minutes(),
+            save_path: None,
         };
         cfg.save()?;
         cfg.sync_local_token_file()?;
@@ -181,7 +231,8 @@ impl DaemonConfig {
 
     pub fn save(&self) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        write_restricted(&config_path(), &json)
+        let path = self.save_path.clone().unwrap_or_else(config_path);
+        write_restricted(&path, &json)
     }
 
     pub fn sync_local_token_file(&self) -> Result<()> {
@@ -306,4 +357,38 @@ pub fn build_pi_env() -> HashMap<String, String> {
         env.insert("PATH".to_string(), parts.join(":"));
     }
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_restricted_is_atomic_and_owner_only() {
+        let dir = std::env::temp_dir()
+            .join(format!("pi-mesh-write-test-{}", random_hex(8)))
+            .join("pi-mesh");
+        let path = dir.join("config.json");
+        write_restricted(&path, "first").unwrap();
+        write_restricted(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+
+        // No temp files left behind.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name() != "config.json")
+            .collect();
+        assert!(leftovers.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
 }

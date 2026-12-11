@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
         Commands::Serve { port, no_tailscale } => run_serve(port, no_tailscale).await,
         Commands::Pair { port } => run_pair(port).await,
         Commands::Devices => run_devices(),
-        Commands::Revoke { device_id } => run_revoke(&device_id),
+        Commands::Revoke { device_id } => run_revoke(&device_id).await,
         Commands::Link {
             url_or_pimesh_link,
             code,
@@ -446,12 +446,76 @@ fn run_devices() -> Result<()> {
     Ok(())
 }
 
-fn run_revoke(device_id: &str) -> Result<()> {
+/// Revoke through the running daemon so its in-memory config changes and the
+/// device's sockets close. Editing config.json behind a running daemon does not
+/// work: the daemon keeps accepting the token and its next save restores it.
+async fn run_revoke(device_id: &str) -> Result<()> {
     let mut cfg = DaemonConfig::load_or_create(None)?;
-    if cfg.revoke_device(device_id)? {
-        println!("Revoked device {device_id}");
-    } else {
-        println!("Device {device_id} not found");
+    let endpoint = format!(
+        "http://127.0.0.1:{}/api/local/devices/{}",
+        cfg.port,
+        percent_encode_path(device_id)
+    );
+    let resp = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?
+        .delete(&endpoint)
+        .bearer_auth(&cfg.local_agent_token)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            let body: serde_json::Value = r.json().await.unwrap_or_default();
+            let error = body
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if status.is_success() {
+                println!("Revoked device {device_id}");
+            } else if status == reqwest::StatusCode::NOT_FOUND && error.is_some() {
+                println!("Device {device_id} not found");
+            } else if status == reqwest::StatusCode::NOT_FOUND {
+                // An older daemon without the revoke endpoint. Edit the file and
+                // tell the user to restart, otherwise the old daemon undoes it.
+                if cfg.revoke_device(device_id)? {
+                    println!(
+                        "Revoked device {device_id} in config.json. The running daemon is too old to apply it live: restart pi-mesh-daemon now, before pairing or linking anything."
+                    );
+                } else {
+                    println!("Device {device_id} not found");
+                }
+            } else {
+                anyhow::bail!(
+                    "daemon refused the revoke ({status}): {}",
+                    error.unwrap_or_else(|| "unknown error".to_string())
+                );
+            }
+        }
+        Err(e) if e.is_connect() => {
+            // No daemon running, so the file is the only copy of the config.
+            if cfg.revoke_device(device_id)? {
+                println!("Revoked device {device_id}");
+            } else {
+                println!("Device {device_id} not found");
+            }
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("could not reach pi-mesh-daemon at {endpoint}"));
+        }
     }
     Ok(())
+}
+
+fn percent_encode_path(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

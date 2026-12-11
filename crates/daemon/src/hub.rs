@@ -31,12 +31,25 @@ pub struct Hub {
     tui_sessions: RwLock<HashMap<String, TuiSessionHandle>>,
     rpc_event_tx: mpsc::UnboundedSender<RpcEvent>,
     pub broadcast_tx: broadcast::Sender<ServerMessage>,
+    /// Fires with a device id whenever that device is revoked, so its open sockets close.
+    pub revoked_tx: broadcast::Sender<String>,
+    /// Root scanned for saved `.jsonl` sessions.
+    sessions_root: PathBuf,
 }
 
 impl Hub {
     pub fn new(config: DaemonConfig, tailscale_url: Option<String>) -> Arc<Self> {
+        Self::with_sessions_root(config, tailscale_url, sessions_dir())
+    }
+
+    pub(crate) fn with_sessions_root(
+        config: DaemonConfig,
+        tailscale_url: Option<String>,
+        sessions_root: PathBuf,
+    ) -> Arc<Self> {
         let (rpc_event_tx, mut rpc_event_rx) = mpsc::unbounded_channel::<RpcEvent>();
         let (broadcast_tx, _) = broadcast::channel::<ServerMessage>(1024);
+        let (revoked_tx, _) = broadcast::channel::<String>(16);
 
         let pi_version = detect_pi_version(config.pi_binary.as_deref());
 
@@ -49,6 +62,8 @@ impl Hub {
             tui_sessions: RwLock::new(HashMap::new()),
             rpc_event_tx,
             broadcast_tx,
+            revoked_tx,
+            sessions_root,
         });
 
         let hub_bg = Arc::clone(&hub);
@@ -89,34 +104,64 @@ impl Hub {
                     continue;
                 }
                 let cutoff = Utc::now() - Duration::minutes(timeout_minutes as i64);
-                let stale: Vec<String> = {
-                    let map = hub_idle.rpc_sessions.read().await;
-                    map.values()
-                        .filter(|(_, s)| is_stale_idle(s, cutoff))
-                        .map(|(_, s)| s.id.clone())
-                        .collect()
-                };
-                for id in stale {
-                    // Re-check right before stopping: a prompt may have woken the session.
-                    let summary = hub_idle
-                        .rpc_sessions
-                        .read()
-                        .await
-                        .get(&id)
-                        .map(|(_, s)| s.clone());
-                    if !summary.is_some_and(|s| is_stale_idle(&s, cutoff)) {
-                        continue;
-                    }
-                    if let Some((handle, _)) = hub_idle.rpc_sessions.write().await.remove(&id) {
-                        info!("auto-sleeping idle rpc session {id} after {timeout_minutes} min");
-                        handle.stop().await;
-                        hub_idle.broadcast_sessions().await;
-                    }
-                }
+                hub_idle.sweep_idle_rpc(cutoff, timeout_minutes).await;
             }
         });
 
         hub
+    }
+
+    /// Stop every RPC session that has been idle since before `cutoff`.
+    ///
+    /// No lock guard may be alive across `stop()` or `broadcast_sessions()`: the latter
+    /// takes `rpc_sessions.read()`, which would deadlock against a held write guard.
+    async fn sweep_idle_rpc(&self, cutoff: chrono::DateTime<Utc>, timeout_minutes: u64) {
+        let stale: Vec<String> = {
+            let map = self.rpc_sessions.read().await;
+            map.values()
+                .filter(|(_, s)| is_stale_idle(s, cutoff))
+                .map(|(_, s)| s.id.clone())
+                .collect()
+        };
+        for id in stale {
+            // Re-check under the write lock: a prompt may have woken the session.
+            let removed = {
+                let mut map = self.rpc_sessions.write().await;
+                if map.get(&id).is_some_and(|(_, s)| is_stale_idle(s, cutoff)) {
+                    map.remove(&id)
+                } else {
+                    None
+                }
+            };
+            if let Some((handle, _)) = removed {
+                info!("auto-sleeping idle rpc session {id} after {timeout_minutes} min");
+                handle.stop().await;
+                self.broadcast_sessions().await;
+            }
+        }
+    }
+
+    /// Clone the handle of a live RPC session out of the map so no guard is held
+    /// while the caller awaits Pi or takes the lock again.
+    async fn rpc_handle(&self, session_id: &str) -> Option<Arc<RpcSessionHandle>> {
+        let map = self.rpc_sessions.read().await;
+        map.get(session_id).map(|(h, _)| Arc::clone(h))
+    }
+
+    /// Clone the bridge sender of a live TUI session out of the map.
+    async fn tui_tx(&self, session_id: &str) -> Option<mpsc::UnboundedSender<DaemonToTui>> {
+        let map = self.tui_sessions.read().await;
+        map.get(session_id).map(|t| t.tx.clone())
+    }
+
+    /// Remove a paired device from the in-memory config, persist it and close the
+    /// device's open sockets. Returns false when the device does not exist.
+    pub async fn revoke_device(&self, device_id: &str) -> Result<bool> {
+        let removed = self.config.write().await.revoke_device(device_id)?;
+        if removed {
+            let _ = self.revoked_tx.send(device_id.to_string());
+        }
+        Ok(removed)
     }
 
     pub async fn machine_info(&self) -> MachineInfo {
@@ -196,7 +241,8 @@ impl Hub {
         }
 
         // 3. Saved on-disk sessions (resumable even when Pi isn't running)
-        let saved = tokio::task::spawn_blocking(|| scan_saved_sessions(&sessions_dir(), 80))
+        let root = self.sessions_root.clone();
+        let saved = tokio::task::spawn_blocking(move || scan_saved_sessions(&root, 80))
             .await
             .unwrap_or_default();
 
@@ -294,12 +340,9 @@ impl Hub {
         }
         // A bridged TUI session can only be stopped by asking Pi to quit gracefully;
         // it then reappears from disk as a `Saved` session.
-        let asked = if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
-                .send(DaemonToTui::Shutdown { request_id: None })
-                .is_ok()
-        } else {
-            false
+        let asked = match self.tui_tx(session_id).await {
+            Some(tx) => tx.send(DaemonToTui::Shutdown { request_id: None }).is_ok(),
+            None => false,
         };
         if asked {
             return Ok(());
@@ -309,25 +352,37 @@ impl Hub {
 
     pub async fn get_messages(&self, session_id: &str) -> Result<Vec<Value>> {
         // 1. Live RPC session
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             return handle.get_messages().await;
         }
-        // 2. Live TUI session
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
+        // 2. Live TUI session. Copy what we need out of the map first: holding the
+        // read guard across the 5s wait would block `update_tui` from the same bridge.
+        let tui = {
+            let map = self.tui_sessions.read().await;
+            map.get(session_id).map(|t| {
+                (
+                    t.tx.clone(),
+                    Arc::clone(&t.pending_messages),
+                    t.summary.session_file.clone(),
+                )
+            })
+        };
+        if let Some((tui_tx, pending, session_file)) = tui {
             let req_id = Uuid::new_v4().to_string();
             let (tx, rx) = oneshot::channel();
-            tui.pending_messages
-                .write()
-                .await
-                .insert(req_id.clone(), tx);
-            let _ = tui.tx.send(DaemonToTui::GetMessages { request_id: req_id });
+            pending.write().await.insert(req_id.clone(), tx);
+            let _ = tui_tx.send(DaemonToTui::GetMessages {
+                request_id: req_id.clone(),
+            });
             if let Ok(Ok(msgs)) = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await
             {
                 return Ok(msgs);
             }
+            pending.write().await.remove(&req_id);
             // Fallback to reading session file on disk if TUI didn't reply in time.
-            if let Some(ref sf) = tui.summary.session_file {
-                return read_saved_messages(Path::new(sf));
+            if let Some(sf) = session_file {
+                return tokio::task::spawn_blocking(move || read_saved_messages(Path::new(&sf)))
+                    .await?;
             }
         }
         // 3. Saved session on disk
@@ -349,13 +404,13 @@ impl Hub {
         streaming_behavior: Option<String>,
     ) -> Result<()> {
         // 1. Live RPC
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             let _ = handle.prompt(message, images, streaming_behavior).await?;
             return Ok(());
         }
         // 2. Live TUI
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::Prompt {
                     request_id: None,
                     message,
@@ -371,7 +426,7 @@ impl Hub {
             let resumed = self
                 .start_rpc_session(saved.cwd, saved.session_file, saved.name, None)
                 .await?;
-            if let Some((handle, _)) = self.rpc_sessions.read().await.get(&resumed.id).cloned() {
+            if let Some(handle) = self.rpc_handle(&resumed.id).await {
                 let _ = handle.prompt(message, images, streaming_behavior).await?;
                 return Ok(());
             }
@@ -380,11 +435,11 @@ impl Hub {
     }
 
     pub async fn abort_session(&self, session_id: &str) -> Result<()> {
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             return handle.abort().await;
         }
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::Abort { request_id: None })
                 .map_err(|_| anyhow::anyhow!("TUI session disconnected"))?;
             return Ok(());
@@ -398,11 +453,11 @@ impl Hub {
         provider: String,
         model_id: String,
     ) -> Result<()> {
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             return handle.set_model(provider, model_id).await;
         }
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::SetModel {
                     request_id: None,
                     provider,
@@ -415,11 +470,11 @@ impl Hub {
     }
 
     pub async fn set_thinking_level(&self, session_id: &str, level: String) -> Result<()> {
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             return handle.set_thinking_level(level).await;
         }
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::SetThinkingLevel {
                     request_id: None,
                     level,
@@ -435,16 +490,19 @@ impl Hub {
         if name.is_empty() {
             anyhow::bail!("session name cannot be empty");
         }
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             handle.set_session_name(name.clone()).await?;
-            if let Some(entry) = self.rpc_sessions.write().await.get_mut(session_id) {
-                entry.1.name = Some(name);
+            {
+                let mut map = self.rpc_sessions.write().await;
+                if let Some(entry) = map.get_mut(session_id) {
+                    entry.1.name = Some(name);
+                }
             }
             self.broadcast_sessions().await;
             return Ok(());
         }
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::SetSessionName {
                     request_id: None,
                     name: name.clone(),
@@ -471,17 +529,20 @@ impl Hub {
     }
 
     pub async fn respond_ui(&self, session_id: &str, response: ExtensionUiResponse) -> Result<()> {
-        if let Some((handle, _)) = self.rpc_sessions.read().await.get(session_id).cloned() {
+        if let Some(handle) = self.rpc_handle(session_id).await {
             handle.respond_ui(response)?;
-            if let Some(entry) = self.rpc_sessions.write().await.get_mut(session_id) {
-                entry.1.pending_dialog = None;
-                entry.1.status = SessionStatus::Working;
+            {
+                let mut map = self.rpc_sessions.write().await;
+                if let Some(entry) = map.get_mut(session_id) {
+                    entry.1.pending_dialog = None;
+                    entry.1.status = SessionStatus::Working;
+                }
             }
             self.broadcast_sessions().await;
             return Ok(());
         }
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            tui.tx
+        if let Some(tui_tx) = self.tui_tx(session_id).await {
+            tui_tx
                 .send(DaemonToTui::RespondUi { response })
                 .map_err(|_| anyhow::anyhow!("TUI session disconnected"))?;
             return Ok(());
@@ -513,12 +574,17 @@ impl Hub {
     }
 
     pub async fn update_tui(&self, session_id: &str, update: impl FnOnce(&mut SessionSummary)) {
-        let mut changed = false;
-        if let Some(tui) = self.tui_sessions.write().await.get_mut(session_id) {
-            update(&mut tui.summary);
-            tui.summary.updated_at = Utc::now().to_rfc3339();
-            changed = true;
-        }
+        let changed = {
+            let mut map = self.tui_sessions.write().await;
+            match map.get_mut(session_id) {
+                Some(tui) => {
+                    update(&mut tui.summary);
+                    tui.summary.updated_at = Utc::now().to_rfc3339();
+                    true
+                }
+                None => false,
+            }
+        };
         if changed {
             self.broadcast_sessions().await;
         }
@@ -530,8 +596,13 @@ impl Hub {
         request_id: &str,
         messages: Vec<Value>,
     ) {
-        if let Some(tui) = self.tui_sessions.read().await.get(session_id) {
-            if let Some(tx) = tui.pending_messages.write().await.remove(request_id) {
+        let pending = {
+            let map = self.tui_sessions.read().await;
+            map.get(session_id).map(|t| Arc::clone(&t.pending_messages))
+        };
+        if let Some(pending) = pending {
+            let tx = pending.write().await.remove(request_id);
+            if let Some(tx) = tx {
                 let _ = tx.send(messages);
             }
         }
@@ -575,5 +646,247 @@ fn detect_pi_version(configured: Option<&str>) -> Option<String> {
         None
     } else {
         Some(s)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::time::Duration as StdDuration;
+
+    /// Upper bound for any single hub call. Before the guard-scope fixes these calls
+    /// never returned, so a timeout turns a hang into a test failure.
+    const LIMIT: StdDuration = StdDuration::from_secs(5);
+
+    pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pi-mesh-{tag}-{}", random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A stand-in for `pi --mode rpc` that answers every command with success.
+    #[cfg(unix)]
+    fn fake_pi(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-pi");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+[ "$1" = "--version" ] && exit 0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\(req-[^"]*\)".*/\1/p')
+  [ -n "$id" ] && printf '{"type":"response","id":"%s","success":true}\n' "$id"
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub(crate) fn test_config(dir: &Path, pi_binary: Option<String>) -> DaemonConfig {
+        DaemonConfig {
+            machine_id: "test-machine".into(),
+            hostname: "test-host".into(),
+            port: 0,
+            local_agent_token: "local-token".into(),
+            use_tailscale_serve: false,
+            // Never run the real pi from tests.
+            pi_binary: Some(pi_binary.unwrap_or_else(|| "/nonexistent/pi".into())),
+            paired_devices: Vec::new(),
+            linked_peers: Vec::new(),
+            rpc_idle_timeout_minutes: 30,
+            save_path: Some(dir.join("config.json")),
+        }
+    }
+
+    pub(crate) fn test_hub(dir: &Path, pi_binary: Option<String>) -> Arc<Hub> {
+        let sessions = dir.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        Hub::with_sessions_root(test_config(dir, pi_binary), None, sessions)
+    }
+
+    fn tui_summary(id: &str) -> SessionSummary {
+        SessionSummary {
+            id: id.into(),
+            session_file: None,
+            name: None,
+            cwd: "/".into(),
+            source: SessionSource::Tui,
+            status: SessionStatus::Idle,
+            model: None,
+            thinking_level: None,
+            message_count: 0,
+            last_preview: None,
+            first_user_prompt: None,
+            updated_at: Utc::now().to_rfc3339(),
+            pending_dialog: None,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn start_fake_rpc(dir: &Path) -> (Arc<Hub>, String) {
+        let pi = fake_pi(dir);
+        let hub = test_hub(dir, Some(pi.to_string_lossy().into_owned()));
+        let summary = tokio::time::timeout(
+            LIMIT,
+            hub.start_rpc_session(dir.to_string_lossy().into_owned(), None, None, None),
+        )
+        .await
+        .expect("start_rpc_session hung")
+        .expect("start_rpc_session failed");
+        (hub, summary.id)
+    }
+
+    async fn rpc_summary(hub: &Hub, id: &str) -> Option<SessionSummary> {
+        hub.rpc_sessions
+            .read()
+            .await
+            .get(id)
+            .map(|(_, s)| s.clone())
+    }
+
+    #[tokio::test]
+    async fn rename_tui_session_does_not_deadlock() {
+        let dir = scratch_dir("rename-tui");
+        let hub = test_hub(&dir, None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.register_tui(tui_summary("tui-1"), tx).await;
+
+        tokio::time::timeout(LIMIT, hub.rename_session("tui-1", "New name".into()))
+            .await
+            .expect("rename_session on a TUI session deadlocked")
+            .unwrap();
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DaemonToTui::SetSessionName { name, .. }) if name == "New name"
+        ));
+        let sessions = tokio::time::timeout(LIMIT, hub.list_all_sessions())
+            .await
+            .expect("hub still wedged after rename");
+        assert_eq!(sessions[0].name.as_deref(), Some("New name"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rename_rpc_session_does_not_deadlock() {
+        let dir = scratch_dir("rename-rpc");
+        let (hub, id) = start_fake_rpc(&dir).await;
+
+        tokio::time::timeout(LIMIT, hub.rename_session(&id, "Renamed".into()))
+            .await
+            .expect("rename_session on an RPC session deadlocked")
+            .unwrap();
+
+        let s = rpc_summary(&hub, &id).await.unwrap();
+        assert_eq!(s.name.as_deref(), Some("Renamed"));
+        hub.stop_session(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn respond_ui_rpc_does_not_deadlock() {
+        let dir = scratch_dir("respond-ui");
+        let (hub, id) = start_fake_rpc(&dir).await;
+        {
+            let mut map = hub.rpc_sessions.write().await;
+            map.get_mut(&id).unwrap().1.status = SessionStatus::NeedsInput;
+        }
+
+        let response = ExtensionUiResponse {
+            id: "dialog-1".into(),
+            value: None,
+            confirmed: Some(true),
+            cancelled: None,
+        };
+        tokio::time::timeout(LIMIT, hub.respond_ui(&id, response))
+            .await
+            .expect("respond_ui on an RPC session deadlocked")
+            .unwrap();
+
+        let s = rpc_summary(&hub, &id).await.unwrap();
+        assert_eq!(s.status, SessionStatus::Working);
+        assert!(s.pending_dialog.is_none());
+        hub.stop_session(&id).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_sweep_does_not_deadlock() {
+        let dir = scratch_dir("idle-sweep");
+        let (hub, id) = start_fake_rpc(&dir).await;
+        {
+            let mut map = hub.rpc_sessions.write().await;
+            let s = &mut map.get_mut(&id).unwrap().1;
+            s.status = SessionStatus::Idle;
+            s.updated_at = (Utc::now() - Duration::hours(2)).to_rfc3339();
+        }
+
+        let cutoff = Utc::now() - Duration::minutes(30);
+        tokio::time::timeout(LIMIT, hub.sweep_idle_rpc(cutoff, 30))
+            .await
+            .expect("idle sweep deadlocked");
+
+        assert!(rpc_summary(&hub, &id).await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn get_messages_does_not_block_tui_updates() {
+        let dir = scratch_dir("get-messages");
+        let hub = test_hub(&dir, None);
+        // Keep the receiver alive but never answer, so get_messages waits its full 5s.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        hub.register_tui(tui_summary("tui-1"), tx).await;
+
+        let waiting = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move { hub.get_messages("tui-1").await })
+        };
+        tokio::time::sleep(StdDuration::from_millis(100)).await;
+
+        tokio::time::timeout(
+            StdDuration::from_secs(2),
+            hub.update_tui("tui-1", |s| s.message_count = 7),
+        )
+        .await
+        .expect("update_tui blocked behind get_messages");
+        waiting.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn revoke_updates_in_memory_config_and_notifies_sockets() {
+        let dir = scratch_dir("revoke");
+        let hub = test_hub(&dir, None);
+        let (device, token) = hub.config.write().await.add_device("phone".into()).unwrap();
+        let mut revoked_rx = hub.revoked_tx.subscribe();
+
+        assert!(hub.revoke_device(&device.device_id).await.unwrap());
+        assert!(!hub.revoke_device(&device.device_id).await.unwrap());
+
+        assert!(
+            hub.config
+                .read()
+                .await
+                .verify_device_token(&token)
+                .is_none()
+        );
+        assert_eq!(revoked_rx.try_recv().unwrap(), device.device_id);
+
+        // A later save (e.g. a new pairing) must not bring the device back.
+        hub.config
+            .write()
+            .await
+            .add_device("tablet".into())
+            .unwrap();
+        let on_disk = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!on_disk.contains(&device.device_id));
+        assert!(on_disk.contains("tablet"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
