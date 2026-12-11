@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use crate::config::{DaemonConfig, PendingPairing, random_hex, sessions_dir};
 use crate::rpc::{RpcEvent, RpcSessionHandle};
-use crate::sessions::{append_saved_session_name, read_saved_messages, scan_saved_sessions};
+use crate::sessions::{
+    SummaryCache, append_saved_session_name, read_saved_messages, scan_saved_sessions_cached,
+};
 use pi_mesh_proto::{
     DaemonToTui, ExtensionUiResponse, ImageAttachment, MachineInfo, PROTOCOL_VERSION, PairResponse,
     ServerMessage, SessionSource, SessionStatus, SessionSummary,
@@ -35,6 +37,8 @@ pub struct Hub {
     pub revoked_tx: broadcast::Sender<String>,
     /// Root scanned for saved `.jsonl` sessions.
     sessions_root: PathBuf,
+    /// Parsed saved-session summaries, reused until a file's mtime or size changes.
+    saved_cache: Arc<std::sync::Mutex<SummaryCache>>,
 }
 
 impl Hub {
@@ -64,6 +68,7 @@ impl Hub {
             broadcast_tx,
             revoked_tx,
             sessions_root,
+            saved_cache: Arc::new(std::sync::Mutex::new(SummaryCache::default())),
         });
 
         let hub_bg = Arc::clone(&hub);
@@ -242,9 +247,14 @@ impl Hub {
 
         // 3. Saved on-disk sessions (resumable even when Pi isn't running)
         let root = self.sessions_root.clone();
-        let saved = tokio::task::spawn_blocking(move || scan_saved_sessions(&root, 80))
-            .await
-            .unwrap_or_default();
+        let cache = Arc::clone(&self.saved_cache);
+        let saved = tokio::task::spawn_blocking(move || {
+            // A poisoned lock only means an earlier scan panicked; the cache is still usable.
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            scan_saved_sessions_cached(&root, 80, &mut cache)
+        })
+        .await
+        .unwrap_or_default();
 
         for s in saved {
             if seen_ids.contains(&s.id) {
@@ -696,6 +706,7 @@ done
             paired_devices: Vec::new(),
             linked_peers: Vec::new(),
             rpc_idle_timeout_minutes: 30,
+            tailnet_port: None,
             save_path: Some(dir.join("config.json")),
         }
     }

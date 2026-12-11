@@ -1,3 +1,4 @@
+use axum::Extension;
 use axum::{
     Json, Router,
     extract::{
@@ -32,28 +33,58 @@ struct TokenQuery {
     token: Option<String>,
 }
 
-pub fn build_router(hub: Arc<Hub>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+/// Which listener accepted a request. Tailscale Serve proxies from 127.0.0.1, so
+/// the peer address cannot tell a tailnet client from a local one; the listener
+/// can, because Serve is only ever pointed at the `Tailnet` one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listener {
+    /// The loopback port local processes use (Pi extension, CLI). Never published.
+    Local,
+    /// The loopback port published through Tailscale Serve. Device tokens only.
+    Tailnet,
+}
 
+/// Endpoints for paired devices and peers, shared by both listeners.
+fn device_routes() -> Router<Arc<Hub>> {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/pair", post(pair_device))
-        .route("/api/local/pair-code", post(local_create_pair_code))
         .route("/api/pair-code", post(create_pair_code))
-        .route(
-            "/api/local/devices/{device_id}",
-            delete(local_revoke_device),
-        )
         .route("/api/peers", get(list_peers))
         .route("/api/peers/link", post(link_peer))
         .route("/api/peers/{machine_id}", delete(remove_peer))
         .route("/api/sessions", get(http_list_sessions))
         .route("/ws", get(client_ws_upgrade))
+}
+
+fn cors() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any)
+}
+
+/// Router for the local loopback listener: device endpoints plus the local-only
+/// ones (`/tui`, `/api/local/*`). The local agent token is accepted here.
+pub fn build_router(hub: Arc<Hub>) -> Router {
+    device_routes()
+        .route("/api/local/pair-code", post(local_create_pair_code))
+        .route(
+            "/api/local/devices/{device_id}",
+            delete(local_revoke_device),
+        )
         .route("/tui", get(tui_ws_upgrade))
-        .layer(cors)
+        .layer(Extension(Listener::Local))
+        .layer(cors())
+        .with_state(hub)
+}
+
+/// Router for the listener Tailscale Serve publishes. The local-only routes do not
+/// exist here at all, and only paired device tokens authorize a request.
+pub fn build_tailnet_router(hub: Arc<Hub>) -> Router {
+    device_routes()
+        .layer(Extension(Listener::Tailnet))
+        .layer(cors())
         .with_state(hub)
 }
 
@@ -170,9 +201,13 @@ pub(crate) fn render_pair_qr(payload_json: &str) -> Option<String> {
 /// Brokered by an already-paired client (e.g. the phone app) so it can hand the
 /// short-lived code to another machine. Authorized by a paired device token or
 /// the local agent token.
-async fn create_pair_code(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> impl IntoResponse {
+async fn create_pair_code(
+    State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let token = extract_bearer(&headers);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -193,9 +228,13 @@ async fn create_pair_code(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> im
         .into_response()
 }
 
-async fn list_peers(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> impl IntoResponse {
+async fn list_peers(
+    State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     let token = extract_bearer(&headers);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -217,11 +256,12 @@ async fn list_peers(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> impl Int
 /// then persist that token alongside its machine info.
 async fn link_peer(
     State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
     headers: HeaderMap,
     Json(req): Json<LinkPeerRequest>,
 ) -> impl IntoResponse {
     let token = extract_bearer(&headers);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -321,11 +361,12 @@ async fn link_peer(
 
 async fn remove_peer(
     State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
     headers: HeaderMap,
     Path(machine_id): Path<String>,
 ) -> impl IntoResponse {
     let token = extract_bearer(&headers);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -349,11 +390,12 @@ async fn remove_peer(
 
 async fn http_list_sessions(
     State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
     let token = extract_bearer(&headers).or(q.token);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unauthorized" })),
@@ -367,11 +409,12 @@ async fn http_list_sessions(
 async fn client_ws_upgrade(
     ws: WebSocketUpgrade,
     State(hub): State<Arc<Hub>>,
+    Extension(listener): Extension<Listener>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
     let token = extract_bearer(&headers).or(q.token);
-    if !is_authorized_client(&hub, token.as_deref()).await {
+    if !is_authorized_client(&hub, token.as_deref(), listener).await {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     // Remember which device owns this socket so a revoke can close it.
@@ -406,13 +449,16 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     raw.strip_prefix("Bearer ").map(|s| s.trim().to_string())
 }
 
-async fn is_authorized_client(hub: &Hub, token: Option<&str>) -> bool {
+/// A paired device token is accepted on either listener. The local agent token
+/// (used by the CLI for `link` and `peers`) is accepted only on the local listener,
+/// so a leaked local token is useless from the tailnet.
+async fn is_authorized_client(hub: &Hub, token: Option<&str>, listener: Listener) -> bool {
     let Some(t) = token else {
         return false;
     };
     let cfg = hub.config.read().await;
-    // Allow either a paired device token or the local loopback agent token (for local testing/CLI).
-    cfg.verify_device_token(t).is_some() || cfg.local_agent_token == t
+    cfg.verify_device_token(t).is_some()
+        || (listener == Listener::Local && cfg.local_agent_token == t)
 }
 
 async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>, device_id: Option<String>) {
@@ -938,6 +984,110 @@ mod tests {
         // Closing the channel ends the task.
         drop(btx);
         tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Serve `router` on an ephemeral loopback port and return its base URL.
+    async fn spawn(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn tailnet_listener_has_no_local_routes_and_rejects_local_token() {
+        let dir = scratch_dir("listeners");
+        let hub = test_hub(&dir, None);
+        let (_, device_token) = hub.config.write().await.add_device("phone".into()).unwrap();
+        let local = spawn(build_router(Arc::clone(&hub))).await;
+        let tailnet = spawn(build_tailnet_router(Arc::clone(&hub))).await;
+        let http = reqwest::Client::new();
+        let local_token = "local-token";
+
+        // Local-only endpoints do not exist on the tailnet listener, even with the right token.
+        let r = http
+            .post(format!("{tailnet}/api/local/pair-code"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = http
+            .delete(format!("{tailnet}/api/local/devices/anything"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = http
+            .get(format!("{tailnet}/tui?token={local_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        // Device endpoints on the tailnet listener take device tokens only.
+        let r = http
+            .get(format!("{tailnet}/api/sessions"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = http
+            .post(format!("{tailnet}/api/pair-code"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let r = http
+            .get(format!("{tailnet}/api/sessions"))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = http
+            .get(format!("{tailnet}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // The local listener keeps serving the CLI and the Pi extension.
+        let r = http
+            .get(format!("{local}/api/peers"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = http
+            .post(format!("{local}/api/local/pair-code"))
+            .bearer_auth(local_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = http
+            .get(format!("{local}/api/sessions"))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = http
+            .get(format!("{local}/api/sessions"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

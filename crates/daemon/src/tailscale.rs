@@ -136,35 +136,166 @@ pub fn ensure_tailscale_serve(port: u16) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn find_existing_serve_url(status: &Value, port: u16) -> Option<String> {
-    let web = status.get("Web")?.as_object()?;
-    let tcp = status.get("TCP").and_then(|v| v.as_object());
-    let needle_1 = format!("http://127.0.0.1:{port}");
-    let needle_2 = format!("http://localhost:{port}");
+/// True when a Serve proxy target points at the daemon's loopback `port`.
+fn proxies_to(proxy: &str, port: u16) -> bool {
+    proxy == format!("http://127.0.0.1:{port}")
+        || proxy == format!("http://localhost:{port}")
+        || proxy == port.to_string()
+}
 
+/// One Serve web listener whose root handler forwards to a given loopback port.
+#[derive(Debug, PartialEq, Eq)]
+struct ServeEntry {
+    host: String,
+    port: String,
+    https: bool,
+}
+
+/// Every Serve web listener whose `/` handler proxies to `port`.
+fn serve_entries_for(status: &Value, port: u16) -> Vec<ServeEntry> {
+    let Some(web) = status.get("Web").and_then(|w| w.as_object()) else {
+        return Vec::new();
+    };
+    let tcp = status.get("TCP").and_then(|v| v.as_object());
+    let mut out = Vec::new();
     for (host_port, cfg) in web {
-        let proxy = cfg
+        // A listener with another kind of root handler (or none) is simply not ours.
+        let Some(proxy) = cfg
             .get("Handlers")
             .and_then(|h| h.get("/"))
             .and_then(|r| r.get("Proxy"))
-            .and_then(|p| p.as_str())?;
-        if proxy != needle_1 && proxy != needle_2 && proxy != port.to_string() {
+            .and_then(|p| p.as_str())
+        else {
+            continue;
+        };
+        if !proxies_to(proxy, port) {
             continue;
         }
-        let (host, p) = host_port.rsplit_once(':')?;
-        let is_https = tcp
+        let Some((host, p)) = host_port.rsplit_once(':') else {
+            continue;
+        };
+        let https = tcp
             .and_then(|t| t.get(p))
             .and_then(|entry| entry.get("HTTPS"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if !is_https {
-            continue;
-        }
-        return Some(if p == "443" {
-            format!("https://{host}")
-        } else {
-            format!("https://{host}:{p}")
+        out.push(ServeEntry {
+            host: host.to_string(),
+            port: p.to_string(),
+            https,
         });
     }
-    None
+    out.sort_by(|a, b| a.port.cmp(&b.port));
+    out
+}
+
+fn find_existing_serve_url(status: &Value, port: u16) -> Option<String> {
+    serve_entries_for(status, port)
+        .into_iter()
+        .find(|e| e.https)
+        .map(|e| {
+            if e.port == "443" {
+                format!("https://{}", e.host)
+            } else {
+                format!("https://{}:{}", e.host, e.port)
+            }
+        })
+}
+
+/// Turn off every Serve listener that forwards to one of `ports`, so nothing keeps
+/// publishing a loopback port the daemon no longer owns (or should not expose).
+/// Returns the listeners that were removed, as `<host>:<port>`.
+pub fn remove_tailscale_serve(ports: &[u16]) -> Result<Vec<String>> {
+    let Some(bin) = find_tailscale_bin() else {
+        return Ok(Vec::new());
+    };
+    let out = Command::new(&bin)
+        .args(["serve", "status", "--json"])
+        .output()
+        .with_context(|| format!("failed invoking {bin} serve status"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("tailscale serve status failed: {}", stderr.trim());
+    }
+    let Ok(status) = serde_json::from_slice::<Value>(&out.stdout) else {
+        // No config at all prints nothing (or non-JSON): nothing to remove.
+        return Ok(Vec::new());
+    };
+
+    let mut removed = Vec::new();
+    for &port in ports {
+        for entry in serve_entries_for(&status, port) {
+            let flag = if entry.https {
+                format!("--https={}", entry.port)
+            } else {
+                format!("--http={}", entry.port)
+            };
+            let res = Command::new(&bin)
+                .args(["serve", &flag, "off"])
+                .output()
+                .with_context(|| format!("failed invoking {bin} serve {flag} off"))?;
+            if !res.status.success() {
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                anyhow::bail!("tailscale serve {flag} off failed: {}", stderr.trim());
+            }
+            removed.push(format!("{}:{}", entry.host, entry.port));
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn status() -> Value {
+        json!({
+            "TCP": { "443": { "HTTPS": true }, "8443": { "HTTPS": true } },
+            "Web": {
+                "host.tailnet.ts.net:8443": {
+                    "Handlers": { "/": { "Path": "/srv/www" } }
+                },
+                "host.tailnet.ts.net:443": {
+                    "Handlers": { "/": { "Proxy": "http://127.0.0.1:7892" } }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn non_proxy_handler_does_not_hide_a_matching_one() {
+        assert_eq!(
+            find_existing_serve_url(&status(), 7892).as_deref(),
+            Some("https://host.tailnet.ts.net")
+        );
+        assert_eq!(find_existing_serve_url(&status(), 7891), None);
+    }
+
+    #[test]
+    fn entries_only_match_the_requested_port() {
+        let entries = serve_entries_for(&status(), 7892);
+        assert_eq!(
+            entries,
+            vec![ServeEntry {
+                host: "host.tailnet.ts.net".into(),
+                port: "443".into(),
+                https: true,
+            }]
+        );
+        assert!(serve_entries_for(&status(), 7891).is_empty());
+        assert!(serve_entries_for(&json!({}), 7892).is_empty());
+    }
+
+    #[test]
+    fn non_default_https_port_keeps_its_port_in_the_url() {
+        let s = json!({
+            "TCP": { "8443": { "HTTPS": true } },
+            "Web": { "h.ts.net:8443": { "Handlers": { "/": { "Proxy": "7892" } } } }
+        });
+        assert_eq!(
+            find_existing_serve_url(&s, 7892).as_deref(),
+            Some("https://h.ts.net:8443")
+        );
+    }
 }

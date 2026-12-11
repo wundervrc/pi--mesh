@@ -44,6 +44,11 @@ pub struct DaemonConfig {
         rename = "rpc_idle_timeout_minutes"
     )]
     pub rpc_idle_timeout_minutes: u64,
+    /// Loopback port of the device-only listener that Tailscale Serve publishes.
+    /// Defaults to `port + 1`. The main `port` (with `/tui` and `/api/local/*`) is
+    /// never published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_port: Option<u16>,
     /// Where `save()` writes. `None` means the default `config_path()`; tests point
     /// it at a scratch file so they never touch the real config.
     #[serde(skip)]
@@ -222,11 +227,20 @@ impl DaemonConfig {
             paired_devices: Vec::new(),
             linked_peers: Vec::new(),
             rpc_idle_timeout_minutes: default_rpc_idle_timeout_minutes(),
+            tailnet_port: None,
             save_path: None,
         };
         cfg.save()?;
         cfg.sync_local_token_file()?;
         Ok(cfg)
+    }
+
+    /// Port of the device-only listener behind Tailscale Serve, or `None` when
+    /// `port + 1` would overflow and nothing was configured.
+    pub fn tailnet_port(&self) -> Option<u16> {
+        self.tailnet_port
+            .or_else(|| self.port.checked_add(1))
+            .filter(|p| *p != self.port)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -390,5 +404,28 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
         }
         let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn tailnet_port_defaults_above_the_local_port() {
+        let mut cfg: DaemonConfig = serde_json::from_value(serde_json::json!({
+            "machineId": "m",
+            "hostname": "h",
+            "port": 7891,
+            "localAgentToken": "t",
+        }))
+        .unwrap();
+        assert_eq!(cfg.tailnet_port(), Some(7892));
+        // Unset stays out of the saved file.
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("tailnetPort"));
+
+        cfg.tailnet_port = Some(9000);
+        assert_eq!(cfg.tailnet_port(), Some(9000));
+        // Never the same port as the local listener.
+        cfg.tailnet_port = Some(7891);
+        assert_eq!(cfg.tailnet_port(), None);
+        cfg.tailnet_port = None;
+        cfg.port = u16::MAX;
+        assert_eq!(cfg.tailnet_port(), None);
     }
 }

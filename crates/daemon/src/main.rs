@@ -8,7 +8,9 @@ mod tailscale;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
@@ -95,7 +97,7 @@ async fn main() -> Result<()> {
             let cfg = DaemonConfig::load_or_create(port)?;
             service::install_service(cfg.port)
         }
-        Commands::UninstallService => service::uninstall_service(),
+        Commands::UninstallService => run_uninstall_service(),
     }
 }
 
@@ -111,7 +113,8 @@ async fn run_setup(port: Option<u16>) -> Result<()> {
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     let mut serve_url: Option<String> = None;
-    match tailscale::serve_status(cfg.port) {
+    let tailnet_port = cfg.tailnet_port().unwrap_or(cfg.port);
+    match tailscale::serve_status(tailnet_port) {
         tailscale::ServeStatus::Active(url) => {
             println!("Tailscale Serve: active (tailnet only) at {url}");
             serve_url = Some(url);
@@ -133,8 +136,7 @@ async fn run_setup(port: Option<u16>) -> Result<()> {
         }
         tailscale::ServeStatus::NotConfigured => {
             println!(
-                "Tailscale Serve: not forwarding 127.0.0.1:{} yet. The daemon retries on every start; check with `tailscale serve status`.",
-                cfg.port
+                "Tailscale Serve: not forwarding 127.0.0.1:{tailnet_port} yet. The daemon retries on every start; check with `tailscale serve status`."
             );
         }
         tailscale::ServeStatus::NotInstalled => {
@@ -187,27 +189,41 @@ async fn run_setup(port: Option<u16>) -> Result<()> {
 async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
     let cfg = DaemonConfig::load_or_create(port)?;
     let bind_port = cfg.port;
-
-    let ts_url = if no_tailscale || !cfg.use_tailscale_serve {
-        None
-    } else {
-        match tailscale::ensure_tailscale_serve(bind_port) {
-            Ok(url) => url,
-            Err(e) => {
-                warn!("Tailscale Serve setup skipped: {e}");
-                None
-            }
-        }
-    };
-
-    let hub = Hub::new(cfg, ts_url.clone());
-    let router = server::build_router(hub);
+    let use_tailscale = !no_tailscale && cfg.use_tailscale_serve;
 
     // Strictly bind to loopback so nothing is ever exposed on LAN.
     let addr = SocketAddr::from(([127, 0, 0, 1], bind_port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind loopback {addr}"))?;
+
+    // Tailscale Serve gets its own loopback listener that only carries the device
+    // endpoints. Serve connects from 127.0.0.1, so a separate port is the only
+    // reliable way to keep `/tui` and `/api/local/*` off the tailnet.
+    let mut tailnet_listener = None;
+    let mut ts_url = None;
+    if use_tailscale {
+        let tailnet_port = cfg.tailnet_port();
+        let mut bound_port = None;
+        match tailnet_port {
+            Some(tp) => {
+                let taddr = SocketAddr::from(([127, 0, 0, 1], tp));
+                match tokio::net::TcpListener::bind(taddr).await {
+                    Ok(l) => {
+                        tailnet_listener = Some(l);
+                        bound_port = Some(tp);
+                    }
+                    Err(e) => warn!(
+                        "could not bind tailnet listener {taddr}: {e}. Tailscale Serve stays off; set `tailnetPort` in config.json to a free port"
+                    ),
+                }
+            }
+            None => warn!("no tailnet port available above {bind_port}; Tailscale Serve stays off"),
+        }
+        ts_url = configure_tailscale_serve(bind_port, bound_port);
+    }
+
+    let hub = Hub::new(cfg, ts_url.clone());
 
     info!("pi-mesh-daemon listening on http://{addr} (loopback only)");
     if let Some(ref url) = ts_url {
@@ -216,7 +232,74 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
         info!("Tailscale Serve not active; local loopback only");
     }
 
-    axum::serve(listener, router).await?;
+    let local = axum::serve(listener, server::build_router(Arc::clone(&hub))).into_future();
+    match tailnet_listener {
+        Some(tl) => {
+            info!(
+                "tailnet listener on http://{} (device endpoints only)",
+                tl.local_addr()?
+            );
+            let tailnet = axum::serve(tl, server::build_tailnet_router(hub)).into_future();
+            tokio::try_join!(local, tailnet)?;
+        }
+        None => local.await?,
+    }
+    Ok(())
+}
+
+/// Point Tailscale Serve at the tailnet listener and make sure the local port is
+/// never published (older versions forwarded Serve straight to it).
+fn configure_tailscale_serve(local_port: u16, tailnet_port: Option<u16>) -> Option<String> {
+    match tailscale::remove_tailscale_serve(&[local_port]) {
+        Ok(removed) if !removed.is_empty() => info!(
+            "stopped publishing local port {local_port} through Tailscale Serve ({})",
+            removed.join(", ")
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            warn!("could not check whether Tailscale Serve publishes local port {local_port}: {e}")
+        }
+    }
+    let tp = tailnet_port?;
+    match tailscale::ensure_tailscale_serve(tp) {
+        Ok(url) => url,
+        Err(e) => {
+            warn!("Tailscale Serve setup skipped: {e}");
+            None
+        }
+    }
+}
+
+/// Remove the boot service, then every Tailscale Serve listener that forwards to
+/// the daemon's ports, so a later process on those ports is not exposed.
+fn run_uninstall_service() -> Result<()> {
+    service::uninstall_service()?;
+    let ports: Vec<u16> = if config::config_path().exists() {
+        let cfg = DaemonConfig::load_or_create(None)?;
+        [Some(cfg.port), cfg.tailnet_port()]
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        vec![7891, 7892]
+    };
+    match tailscale::remove_tailscale_serve(&ports) {
+        Ok(removed) if removed.is_empty() => {
+            println!("Tailscale Serve: nothing forwards to the daemon ports");
+        }
+        Ok(removed) => println!("Removed Tailscale Serve for {}", removed.join(", ")),
+        Err(e) => {
+            println!("Could not remove Tailscale Serve automatically: {e}");
+            println!(
+                "Check `tailscale serve status` and turn off any listener forwarding to 127.0.0.1:{}, for example `tailscale serve --https=443 off`.",
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" or 127.0.0.1:")
+            );
+        }
+    }
     Ok(())
 }
 

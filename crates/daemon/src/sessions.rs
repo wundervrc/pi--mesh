@@ -1,9 +1,11 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::config::random_hex;
 use pi_mesh_proto::{SessionSource, SessionStatus, SessionSummary};
@@ -11,34 +13,93 @@ use pi_mesh_proto::{SessionSource, SessionStatus, SessionSummary};
 /// Longest title-style snippet kept from a session's first user message.
 const FIRST_PROMPT_MAX_CHARS: usize = 60;
 
-/// Scan `~/.pi/agent/sessions/` for persisted `.jsonl` Pi sessions.
-pub fn scan_saved_sessions(sessions_root: &Path, limit: usize) -> Vec<SessionSummary> {
+/// Parsed summaries of saved session files, keyed by path and reused while the
+/// file's mtime and length are unchanged. Broadcasts fire on every TUI state
+/// update, so without this every one of them re-read and re-parsed each file.
+#[derive(Default)]
+pub struct SummaryCache {
+    entries: HashMap<PathBuf, CachedSummary>,
+    /// Number of files actually parsed, for tests.
+    parses: usize,
+}
+
+struct CachedSummary {
+    mtime: SystemTime,
+    len: u64,
+    summary: Option<SessionSummary>,
+}
+
+impl SummaryCache {
+    #[cfg(test)]
+    pub fn parses(&self) -> usize {
+        self.parses
+    }
+}
+
+/// Scan `~/.pi/agent/sessions/` for persisted `.jsonl` Pi sessions, newest first.
+/// Only files that changed since `cache` last saw them are parsed.
+pub fn scan_saved_sessions_cached(
+    sessions_root: &Path,
+    limit: usize,
+    cache: &mut SummaryCache,
+) -> Vec<SessionSummary> {
     if !sessions_root.exists() {
+        cache.entries.clear();
         return Vec::new();
     }
 
-    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut files: Vec<JsonlFile> = Vec::new();
     collect_jsonl_files(sessions_root, &mut files);
+    // Forget files that were deleted so the cache cannot grow without bound.
+    let present: HashSet<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+    cache.entries.retain(|p, _| present.contains(p.as_path()));
     // Most recently modified first.
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by(|a, b| b.mtime.cmp(&a.mtime));
 
     let mut out = Vec::new();
-    for (mtime, path) in files {
+    for file in files {
         if out.len() >= limit {
             break;
         }
-        if let Ok(summary) = parse_session_summary(&path, mtime) {
-            // Header-only session files hold no conversation, so they never earn a row in the app.
-            if summary.message_count == 0 {
-                continue;
-            }
-            out.push(summary);
+        let fresh = cache
+            .entries
+            .get(&file.path)
+            .is_some_and(|c| c.mtime == file.mtime && c.len == file.len);
+        if !fresh {
+            cache.parses += 1;
+            let summary = parse_session_summary(&file.path, file.mtime).ok();
+            cache.entries.insert(
+                file.path.clone(),
+                CachedSummary {
+                    mtime: file.mtime,
+                    len: file.len,
+                    summary,
+                },
+            );
         }
+        let Some(summary) = cache
+            .entries
+            .get(&file.path)
+            .and_then(|c| c.summary.as_ref())
+        else {
+            continue;
+        };
+        // Header-only session files hold no conversation, so they never earn a row in the app.
+        if summary.message_count == 0 {
+            continue;
+        }
+        out.push(summary.clone());
     }
     out
 }
 
-fn collect_jsonl_files(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf)>) {
+struct JsonlFile {
+    mtime: SystemTime,
+    len: u64,
+    path: PathBuf,
+}
+
+fn collect_jsonl_files(dir: &Path, out: &mut Vec<JsonlFile>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -47,11 +108,13 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<(std::time::SystemTime, PathBuf
         if path.is_dir() {
             collect_jsonl_files(&path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
+            let meta = entry.metadata().ok();
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            out.push((mtime, path));
+            let len = meta.map(|m| m.len()).unwrap_or(0);
+            out.push(JsonlFile { mtime, len, path });
         }
     }
 }
@@ -317,6 +380,52 @@ mod tests {
         assert_eq!(summary.id, "root");
         assert_eq!(summary.name.as_deref(), Some("renamed session"));
         assert_eq!(summary.message_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_session(path: &Path, id: &str, text: &str) {
+        let header = serde_json::json!({ "type": "session", "id": id, "cwd": "/tmp" });
+        let message = serde_json::json!({
+            "type": "message",
+            "id": "m1",
+            "parentId": id,
+            "message": { "role": "user", "content": text },
+        });
+        let mut file = File::create(path).unwrap();
+        writeln!(file, "{header}").unwrap();
+        writeln!(file, "{message}").unwrap();
+    }
+
+    #[test]
+    fn cached_scan_only_reparses_changed_files() {
+        let dir = std::env::temp_dir().join(format!("pi-mesh-cache-test-{}", random_hex(8)));
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        let a = dir.join("a.jsonl");
+        let b = dir.join("nested").join("b.jsonl");
+        write_session(&a, "a", "first");
+        write_session(&b, "b", "second");
+
+        let mut cache = SummaryCache::default();
+        assert_eq!(scan_saved_sessions_cached(&dir, 80, &mut cache).len(), 2);
+        assert_eq!(cache.parses(), 2);
+
+        // Nothing changed: no file is parsed again.
+        assert_eq!(scan_saved_sessions_cached(&dir, 80, &mut cache).len(), 2);
+        assert_eq!(cache.parses(), 2);
+
+        // A rename appends to one file, which changes its length (and mtime).
+        append_saved_session_name(&a, "renamed").unwrap();
+        let sessions = scan_saved_sessions_cached(&dir, 80, &mut cache);
+        assert_eq!(cache.parses(), 3);
+        let renamed = sessions.iter().find(|s| s.id == "a").unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("renamed"));
+
+        // Deleted files drop out of both the result and the cache.
+        fs::remove_file(&b).unwrap();
+        let sessions = scan_saved_sessions_cached(&dir, 80, &mut cache);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

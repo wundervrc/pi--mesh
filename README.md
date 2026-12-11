@@ -37,7 +37,7 @@ extension        pi-mesh-bridge, the Pi extension that bridges terminal sessions
 app              the Flutter client for Android, iOS, Linux, macOS and Windows
 ```
 
-The daemon binds `127.0.0.1:7891`, asks Tailscale for private HTTPS and serializes all traffic as JSON over HTTP and WebSocket. It spawns `pi --mode rpc` when it needs a session of its own and it keeps a table of paired devices.
+The daemon binds `127.0.0.1:7891` for local clients and `127.0.0.1:7892` for the tailnet, asks Tailscale for private HTTPS on the second one and serializes all traffic as JSON over HTTP and WebSocket. It spawns `pi --mode rpc` when it needs a session of its own and it keeps a table of paired devices.
 
 The extension is a Pi package. For every interactive `pi` terminal it opens a loopback WebSocket to the daemon, registers the session and forwards events. Prompts the phone sends are delivered to the same live terminal, so you can leave a session running in `tmux` and pick it up from the couch.
 
@@ -106,34 +106,43 @@ On machine A, `pi-mesh-daemon devices` lists the paired devices and `pi-mesh-dae
 3. Waits two seconds and then checks `tailscale serve status`. If Tailscale refuses because your user is not the operator, it prints the exact command to fix that. On Linux that command is `sudo tailscale set --operator=$USER`.
 4. Asks the running service for a pairing code and prints the QR code, the URL, the code and the `pimesh://` link.
 
-Nothing about the setup is hidden. The config is a plain JSON file, the service file is in the standard location and `pi-mesh-daemon uninstall-service` removes the service again.
+Nothing about the setup is hidden. The config is a plain JSON file, the service file is in the standard location and `pi-mesh-daemon uninstall-service` removes the service and the Tailscale Serve route again.
 
 ## Security model
 
 ### Loopback only
 
-The daemon binds `127.0.0.1` and nothing else. There is no LAN listener, no wildcard bind and no port forward. Anything that reaches the daemon has already passed through one of the two doors below.
+The daemon binds `127.0.0.1` and nothing else. There is no LAN listener, no wildcard bind and no port forward. It opens two loopback listeners:
+
+- the local port (`port`, default `7891`) for the Pi extension and the CLI. It carries every endpoint, including `/tui` and `/api/local/*`, and is never published.
+- the tailnet port (`tailnetPort`, default `port + 1`) for Tailscale Serve. It carries only the device endpoints. `/tui` and `/api/local/*` do not exist on it, and it accepts paired device tokens only.
+
+Tailscale Serve connects from `127.0.0.1` too, so the daemon tells the two apart by the listener a connection arrives on, not by its address or by request headers.
 
 ### Private Tailscale Serve
 
-Remote access goes through `tailscale serve --bg --https=443 http://127.0.0.1:7891`, which publishes the daemon on `https://<host>.<tailnet>.ts.net` with a real certificate, visible only to devices on your tailnet. `pi--mesh` never uses `tailscale funnel`, the command that would expose the daemon to the public internet. If port 443 is taken it tries 8443 and then 10000.
+Remote access goes through `tailscale serve --bg --https=443 http://127.0.0.1:7892`, which publishes the tailnet listener on `https://<host>.<tailnet>.ts.net` with a real certificate, visible only to devices on your tailnet. `pi--mesh` never uses `tailscale funnel`, the command that would expose the daemon to the public internet. If port 443 is taken it tries 8443 and then 10000. On every start the daemon also turns off any Serve route that still points at the local port, which older versions published.
 
 ### Per-device tokens
 
-Pairing hands the client a random 64 character token. The daemon stores only its SHA-256 hash in `config.json`, so the config never leaks a usable credential. Every session request and every WebSocket upgrade must present a device token as a bearer header or a `token` query parameter.
+Pairing hands the client a random 64 character token. The daemon stores only its SHA-256 hash in `config.json`, so the config does not leak a usable device token. It does hold two other secrets in plain text: the local agent token and, for every linked machine, the device token this daemon uses to reach it. Treat `config.json` like a key file. Every session request and every WebSocket upgrade must present a device token as a bearer header or a `token` query parameter.
 
 Pairing codes live in memory, expire after ten minutes and are single use, so a code that leaks is worthless once it has been used or once the timer runs out.
 
-A second secret, the local agent token, exists only for loopback clients: the Pi extension and the CLI. Any process that can read `~/.pi/agent/pi-mesh/agent-token` can act on the daemon, and that file is written with mode `0600`. It unlocks `/tui` and `/api/local/pair-code`, the two endpoints that never leave the loopback interface.
+A second secret, the local agent token, exists only for local clients: the Pi extension and the CLI. Any process that can read `~/.pi/agent/pi-mesh/agent-token` can act on the daemon, and that file is written with mode `0600`. The token is accepted only on the local port. It unlocks `/tui` and `/api/local/*` there, and the device endpoints for the CLI. On the tailnet port it is rejected like any unknown token.
+
+`pi-mesh-daemon revoke <id>` asks the running daemon to drop the device, so its token stops working at once and its open WebSockets close.
 
 Files to know:
 
 ```
-~/.pi/agent/pi-mesh/config.json    device hashes, linked peers, machine identity (0600)
+~/.pi/agent/pi-mesh/config.json    device hashes, local agent token, linked peers with their tokens, machine identity (0600)
 ~/.pi/agent/pi-mesh/agent-token    port and local agent token for loopback clients (0600)
 ```
 
-What is not protected: `/api/health` is open and returns only machine metadata. CORS is also permissive. Neither is reachable outside the loopback interface and the tailnet. Every session endpoint still requires a device token.
+Both files are written atomically with mode `0600`, and the `pi-mesh` directory is created with mode `0700`.
+
+What is not protected: `/api/health` is open on both ports and returns machine metadata (hostname, versions and the tailnet URL) to any device on your tailnet and any local process. CORS is also permissive. Every other endpoint requires a token.
 
 ## Building
 
@@ -235,6 +244,7 @@ The IPA is written to `app/build/ios/ipa`. The simulator is enough for UI work, 
   "port": 7891,
   "localAgentToken": "64 hex characters",
   "useTailscaleServe": true,
+  "tailnetPort": 7892,
   "piBinary": null,
   "pairedDevices": [],
   "linkedPeers": []
@@ -259,22 +269,25 @@ pi-mesh-daemon revoke <id>        revoke a paired device
 pi-mesh-daemon link <url|link>    link another machine, with --code when needed
 pi-mesh-daemon peers              list linked machines
 pi-mesh-daemon install-service    install and start the user boot service
-pi-mesh-daemon uninstall-service  stop and remove the user boot service
+pi-mesh-daemon uninstall-service  stop and remove the user boot service and its Tailscale Serve route
 ```
 
 ## HTTP surface
 
+Routes marked local exist only on the local port.
+
 ```
 GET    /api/health                  machine metadata, unauthenticated
 POST   /api/pair                    exchange a pairing code for a device token
-POST   /api/local/pair-code         new pairing code, local agent token only
+POST   /api/local/pair-code         new pairing code, local agent token only (local)
+DELETE /api/local/devices/{id}      revoke a paired device, local agent token only (local)
 POST   /api/pair-code               new pairing code for a paired device
 GET    /api/peers                   linked machines
 POST   /api/peers/link              link another machine
 DELETE /api/peers/{machineId}       unlink a machine
 GET    /api/sessions                session list
 GET    /ws?token=...                session stream for the app
-GET    /tui?token=...               loopback stream used by the Pi extension
+GET    /tui?token=...               stream used by the Pi extension (local)
 ```
 
 ## Troubleshooting
@@ -285,7 +298,8 @@ GET    /tui?token=...               loopback stream used by the Pi extension
 - macOS: run `pi-mesh-daemon serve` in a terminal to see the log. The log is also available through `log show --last 5m --predicate 'process == "pi-mesh-daemon"'`.
 - Tailscale Serve refused: run `sudo tailscale set --operator=$USER` on Linux, then run `pi-mesh-daemon setup` again.
 - Sessions missing: sessions appear while `pi` runs in a terminal with the extension loaded. Saved history appears once a session has at least one message under `~/.pi/agent/sessions/`. Header-only session files are skipped on purpose.
-- Start over: `pi-mesh-daemon uninstall-service`, delete `~/.pi/agent/pi-mesh` and run `pi-mesh-daemon setup` again.
+- Port `7892` taken: set `tailnetPort` in `config.json` to a free port and restart the daemon. Until then it runs without Tailscale Serve.
+- Start over: `pi-mesh-daemon uninstall-service` (it also turns off the Tailscale Serve route), delete `~/.pi/agent/pi-mesh` and run `pi-mesh-daemon setup` again.
 
 ## License
 
