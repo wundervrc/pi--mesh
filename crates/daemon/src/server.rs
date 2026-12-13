@@ -414,19 +414,14 @@ async fn client_ws_upgrade(
     Query(q): Query<TokenQuery>,
 ) -> impl IntoResponse {
     let token = extract_bearer(&headers).or(q.token);
-    if !is_authorized_client(&hub, token.as_deref(), listener).await {
+    // One atomic lookup: authorization and device identity come from the same
+    // config snapshot, so a device revoked between two reads can never be
+    // upgraded as a local client that does not watch revocations.
+    let Some(auth) = authorize_client(&hub, token.as_deref(), listener).await else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-    // Remember which device owns this socket so a revoke can close it.
-    let device_id = match token.as_deref() {
-        Some(t) => hub
-            .config
-            .read()
-            .await
-            .verify_device_token(t)
-            .map(|d| d.device_id.clone()),
-        None => None,
     };
+    // Remember which device owns this socket so a revoke can close it.
+    let device_id = auth.device_id().map(str::to_string);
     ws.on_upgrade(move |socket| handle_client_ws(socket, hub, device_id))
 }
 
@@ -449,16 +444,48 @@ fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     raw.strip_prefix("Bearer ").map(|s| s.trim().to_string())
 }
 
+/// Who a request authenticated as, resolved from a single config snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientAuth {
+    /// A paired device token. Carries the device id so a socket can be closed on revoke.
+    Device(String),
+    /// The local agent token, accepted only on `Listener::Local`.
+    Local,
+}
+
+impl ClientAuth {
+    /// Id of the paired device behind the request, if it was one.
+    pub fn device_id(&self) -> Option<&str> {
+        match self {
+            ClientAuth::Device(id) => Some(id),
+            ClientAuth::Local => None,
+        }
+    }
+}
+
+/// Resolve who `token` is, taking the config lock exactly once.
+///
 /// A paired device token is accepted on either listener. The local agent token
 /// (used by the CLI for `link` and `peers`) is accepted only on the local listener,
 /// so a leaked local token is useless from the tailnet.
-async fn is_authorized_client(hub: &Hub, token: Option<&str>, listener: Listener) -> bool {
-    let Some(t) = token else {
-        return false;
-    };
+async fn authorize_client(
+    hub: &Hub,
+    token: Option<&str>,
+    listener: Listener,
+) -> Option<ClientAuth> {
+    let t = token?;
     let cfg = hub.config.read().await;
-    cfg.verify_device_token(t).is_some()
-        || (listener == Listener::Local && cfg.local_agent_token == t)
+    if let Some(device) = cfg.verify_device_token(t) {
+        return Some(ClientAuth::Device(device.device_id.clone()));
+    }
+    if listener == Listener::Local && cfg.local_agent_token == t {
+        return Some(ClientAuth::Local);
+    }
+    None
+}
+
+async fn is_authorized_client(hub: &Hub, token: Option<&str>, listener: Listener) -> bool {
+    authorize_client(hub, token, listener).await.is_some()
 }
 
 async fn handle_client_ws(socket: WebSocket, hub: Arc<Hub>, device_id: Option<String>) {
@@ -984,6 +1011,50 @@ mod tests {
         // Closing the channel ends the task.
         drop(btx);
         tokio::time::timeout(timeout, task).await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn authorize_client_resolves_identity_in_one_lookup() {
+        let dir = scratch_dir("authorize");
+        let hub = test_hub(&dir, None);
+        let (device, device_token) = hub.config.write().await.add_device("phone".into()).unwrap();
+
+        // A paired device token is a device on either listener, with its id.
+        assert_eq!(
+            authorize_client(&hub, Some(&device_token), Listener::Local).await,
+            Some(ClientAuth::Device(device.device_id.clone()))
+        );
+        assert_eq!(
+            authorize_client(&hub, Some(&device_token), Listener::Tailnet).await,
+            Some(ClientAuth::Device(device.device_id.clone()))
+        );
+        // The local token is local-only.
+        assert_eq!(
+            authorize_client(&hub, Some("local-token"), Listener::Local).await,
+            Some(ClientAuth::Local)
+        );
+        assert_eq!(
+            authorize_client(&hub, Some("local-token"), Listener::Tailnet).await,
+            None
+        );
+        // Unknown and missing tokens are rejected.
+        assert_eq!(
+            authorize_client(&hub, Some("wrong"), Listener::Local).await,
+            None
+        );
+        assert_eq!(authorize_client(&hub, None, Listener::Local).await, None);
+        // A revoked device token is rejected on both listeners.
+        assert!(hub.revoke_device(&device.device_id).await.unwrap());
+        assert_eq!(
+            authorize_client(&hub, Some(&device_token), Listener::Local).await,
+            None
+        );
+        assert_eq!(
+            authorize_client(&hub, Some(&device_token), Listener::Tailnet).await,
+            None
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

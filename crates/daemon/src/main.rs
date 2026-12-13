@@ -113,7 +113,17 @@ async fn run_setup(port: Option<u16>) -> Result<()> {
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     let mut serve_url: Option<String> = None;
-    let tailnet_port = cfg.tailnet_port().unwrap_or(cfg.port);
+    // Never fall back to `cfg.port`: Serve on the local listener would publish
+    // `/tui` and `/api/local/*` to the tailnet.
+    if cfg.tailnet_port_collides() {
+        warn!(
+            "configured tailnetPort {:?} collides with port {}; the daemon listens for Tailscale Serve on {}",
+            cfg.tailnet_port,
+            cfg.port,
+            cfg.tailnet_port().unwrap_or_default()
+        );
+    }
+    let tailnet_port = cfg.tailnet_port().unwrap_or_default();
     match tailscale::serve_status(tailnet_port) {
         tailscale::ServeStatus::Active(url) => {
             println!("Tailscale Serve: active (tailnet only) at {url}");
@@ -210,24 +220,28 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
     let mut tailnet_listener = None;
     let mut ts_url = None;
     if use_tailscale {
-        let tailnet_port = cfg.tailnet_port();
-        let mut bound_port = None;
-        match tailnet_port {
-            Some(tp) => {
+        if cfg.tailnet_port_collides() {
+            let alternate = cfg.tailnet_port().unwrap_or_default();
+            warn!(
+                "configured tailnetPort {:?} collides with port {bind_port}; falling back to {alternate} for the tailnet listener",
+                cfg.tailnet_port
+            );
+        }
+        match cfg.tailnet_port() {
+            Some(tp) if tp != bind_port => {
                 let taddr = SocketAddr::from(([127, 0, 0, 1], tp));
                 match tokio::net::TcpListener::bind(taddr).await {
                     Ok(l) => {
                         tailnet_listener = Some(l);
-                        bound_port = Some(tp);
+                        ts_url = configure_tailscale_serve(tp);
                     }
                     Err(e) => warn!(
                         "could not bind tailnet listener {taddr}: {e}. Tailscale Serve stays off; set `tailnetPort` in config.json to a free port"
                     ),
                 }
             }
-            None => warn!("no tailnet port available above {bind_port}; Tailscale Serve stays off"),
+            _ => warn!("no tailnet port distinct from {bind_port}; Tailscale Serve stays off"),
         }
-        ts_url = bound_port.and_then(configure_tailscale_serve);
     }
 
     let hub = Hub::new(cfg, ts_url.clone());
@@ -258,11 +272,20 @@ async fn run_serve(port: Option<u16>, no_tailscale: bool) -> Result<()> {
 /// `/api/local/*`).
 fn unpublish_local_port(local_port: u16) {
     match tailscale::remove_tailscale_serve(&[local_port]) {
-        Ok(removed) if !removed.is_empty() => info!(
-            "stopped publishing local port {local_port} through Tailscale Serve ({})",
-            removed.join(", ")
-        ),
-        Ok(_) => {}
+        Ok(tailscale::RemoveServeOutcome::NotInstalled) => {}
+        Ok(tailscale::RemoveServeOutcome::Done { removed, errors }) => {
+            if !removed.is_empty() {
+                info!(
+                    "stopped publishing local port {local_port} through Tailscale Serve ({})",
+                    removed.join(", ")
+                );
+            }
+            for e in errors {
+                warn!(
+                    "could not stop Tailscale Serve handler {e}; it may still publish local port {local_port}"
+                );
+            }
+        }
         Err(e) => {
             warn!("could not check whether Tailscale Serve publishes local port {local_port}: {e}")
         }
@@ -294,10 +317,26 @@ fn run_uninstall_service() -> Result<()> {
         vec![7891, 7892]
     };
     match tailscale::remove_tailscale_serve(&ports) {
-        Ok(removed) if removed.is_empty() => {
-            println!("Tailscale Serve: nothing forwards to the daemon ports");
+        Ok(tailscale::RemoveServeOutcome::NotInstalled) => {
+            println!("Tailscale is not installed; nothing to remove from Tailscale Serve.");
         }
-        Ok(removed) => println!("Removed Tailscale Serve for {}", removed.join(", ")),
+        Ok(tailscale::RemoveServeOutcome::Done { removed, errors }) => {
+            if !removed.is_empty() {
+                println!("Removed Tailscale Serve for {}", removed.join(", "));
+            }
+            if errors.is_empty() {
+                if removed.is_empty() {
+                    println!("Tailscale Serve: nothing forwards to the daemon ports");
+                }
+            } else {
+                for e in &errors {
+                    println!("Could not remove a Tailscale Serve handler: {e}");
+                }
+                println!(
+                    "Check `tailscale serve status` and turn the remaining listeners off, for example `tailscale serve --https=443 --set-path=/ off`."
+                );
+            }
+        }
         Err(e) => {
             println!("Could not remove Tailscale Serve automatically: {e}");
             println!(

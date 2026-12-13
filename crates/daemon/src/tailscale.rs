@@ -229,13 +229,26 @@ fn find_existing_serve_url(status: &Value, port: u16) -> Option<String> {
         })
 }
 
+/// Outcome of removing the Serve handlers that publish the daemon's ports.
+#[derive(Debug)]
+pub enum RemoveServeOutcome {
+    /// The Tailscale CLI is not installed, so there is nothing we could remove.
+    NotInstalled,
+    /// Removal was attempted (maybe on zero handlers). Each handler is reported
+    /// as `<host>:<port><path>`; a handler that failed is in `errors` and the
+    /// remaining ones were still attempted, so both lists can be non-empty.
+    Done {
+        removed: Vec<String>,
+        errors: Vec<String>,
+    },
+}
+
 /// Turn off every Serve handler that forwards to one of `ports`, so nothing keeps
 /// publishing a loopback port the daemon no longer owns (or should not expose).
 /// Other handlers on the same listener are left alone.
-/// Returns the handlers that were removed, as `<host>:<port><path>`.
-pub fn remove_tailscale_serve(ports: &[u16]) -> Result<Vec<String>> {
+pub fn remove_tailscale_serve(ports: &[u16]) -> Result<RemoveServeOutcome> {
     let Some(bin) = find_tailscale_bin() else {
-        return Ok(Vec::new());
+        return Ok(RemoveServeOutcome::NotInstalled);
     };
     let out = Command::new(&bin)
         .args(["serve", "status", "--json"])
@@ -245,28 +258,45 @@ pub fn remove_tailscale_serve(ports: &[u16]) -> Result<Vec<String>> {
         let stderr = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("tailscale serve status failed: {}", stderr.trim());
     }
-    let Ok(status) = serde_json::from_slice::<Value>(&out.stdout) else {
-        // No config at all prints nothing (or non-JSON): nothing to remove.
-        return Ok(Vec::new());
-    };
-
-    let mut removed = Vec::new();
-    for &port in ports {
-        for entry in serve_handlers_for(&status, port) {
-            let args = serve_off_args(&entry);
-            let shown = args.join(" ");
-            let res = Command::new(&bin)
-                .args(&args)
-                .output()
-                .with_context(|| format!("failed invoking {bin} {shown}"))?;
-            if !res.status.success() {
-                let stderr = String::from_utf8_lossy(&res.stderr);
-                anyhow::bail!("tailscale {shown} failed: {}", stderr.trim());
+    // No config at all prints nothing (or non-JSON): nothing to remove.
+    let status = serde_json::from_slice::<Value>(&out.stdout).unwrap_or_default();
+    Ok(remove_serve_handlers(&status, ports, |entry| {
+        let args = serve_off_args(entry);
+        let shown = args.join(" ");
+        match Command::new(&bin).args(&args).output() {
+            Ok(res) if res.status.success() => Ok(()),
+            Ok(res) => {
+                let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                Err(if stderr.is_empty() {
+                    format!("tailscale {shown} failed ({})", res.status)
+                } else {
+                    format!("tailscale {shown} failed: {stderr}")
+                })
             }
-            removed.push(format!("{}:{}{}", entry.host, entry.port, entry.path));
+            Err(e) => Err(format!("failed invoking {bin} {shown}: {e}")),
+        }
+    }))
+}
+
+/// Remove every handler of `status` that forwards to one of `ports` with `run_off`.
+/// One failing handler is recorded rather than aborting the sweep: a listener we
+/// cannot turn off must not leave the others published.
+fn remove_serve_handlers<F>(status: &Value, ports: &[u16], mut run_off: F) -> RemoveServeOutcome
+where
+    F: FnMut(&ServeEntry) -> Result<(), String>,
+{
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    for &port in ports {
+        for entry in serve_handlers_for(status, port) {
+            let label = format!("{}:{}{}", entry.host, entry.port, entry.path);
+            match run_off(&entry) {
+                Ok(()) => removed.push(label),
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
         }
     }
-    Ok(removed)
+    RemoveServeOutcome::Done { removed, errors }
 }
 
 #[cfg(test)]
@@ -323,6 +353,73 @@ mod tests {
             find_existing_serve_url(&s, 7892).as_deref(),
             Some("https://h.ts.net:8443")
         );
+    }
+
+    /// Two root handlers for the same loopback port on different listeners.
+    fn two_handlers() -> Value {
+        json!({
+            "TCP": { "443": { "HTTPS": true }, "80": { "HTTP": true } },
+            "Web": {
+                "h.ts.net:443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:7891" } } },
+                "h.ts.net:80": { "Handlers": { "/": { "Proxy": "http://localhost:7891" } } }
+            }
+        })
+    }
+
+    #[test]
+    fn removal_continues_past_a_failed_handler() {
+        let mut attempted = Vec::new();
+        let outcome = remove_serve_handlers(&two_handlers(), &[7891], |entry| {
+            attempted.push(serve_off_args(entry).join(" "));
+            if entry.https {
+                Err("Access denied".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        // The HTTPS handler failed, yet the HTTP one was still turned off.
+        assert_eq!(
+            attempted,
+            vec![
+                "serve --https=443 --set-path=/ off",
+                "serve --http=80 --set-path=/ off"
+            ]
+        );
+        match outcome {
+            RemoveServeOutcome::Done { removed, errors } => {
+                assert_eq!(removed, vec!["h.ts.net:80/".to_string()]);
+                assert_eq!(errors, vec!["h.ts.net:443/: Access denied".to_string()]);
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn removal_reports_success_without_errors() {
+        let outcome = remove_serve_handlers(&two_handlers(), &[7891], |_| Ok(()));
+        match outcome {
+            RemoveServeOutcome::Done { removed, errors } => {
+                assert_eq!(removed.len(), 2);
+                assert!(errors.is_empty());
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn not_installed_is_distinct_from_nothing_to_remove() {
+        // A missing binary never looks like "we checked and found nothing".
+        let missing = RemoveServeOutcome::NotInstalled;
+        assert!(!matches!(missing, RemoveServeOutcome::Done { .. }));
+        let empty = remove_serve_handlers(&json!({}), &[7891, 7892], |_| Ok(()));
+        assert!(!matches!(empty, RemoveServeOutcome::NotInstalled));
+        match empty {
+            RemoveServeOutcome::Done { removed, errors } => {
+                assert!(removed.is_empty());
+                assert!(errors.is_empty());
+            }
+            other => panic!("expected Done, got {other:?}"),
+        }
     }
 
     #[test]

@@ -155,11 +155,25 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Force an existing directory to mode 0700. A `pi-mesh` directory left behind
+/// with 0755 (an older install, a manual `mkdir`) must not stay world-readable
+/// just because it predates this code.
+#[cfg(unix)]
+pub(crate) fn tighten_dir_mode(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(dir) {
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
 /// Write `content` to `path` atomically with owner-only permissions.
 ///
 /// The data goes to a temp file in the same directory that is created with mode
 /// 0600 from the start (so it is never world-readable), is fsynced, and then
-/// renamed over the target. A crash mid-write leaves the old file intact.
+/// renamed over the target. A crash mid-write leaves the old file intact. The
+/// parent directory is tightened to 0700 and fsynced after the rename.
 pub(crate) fn write_restricted(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
 
@@ -183,6 +197,8 @@ pub(crate) fn write_restricted(path: &Path, content: &str) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    #[cfg(unix)]
+    tighten_dir_mode(parent);
 
     let file_name = path
         .file_name()
@@ -205,6 +221,11 @@ pub(crate) fn write_restricted(path: &Path, content: &str) -> Result<()> {
         f.sync_all()?;
         drop(f);
         fs::rename(&tmp, path).with_context(|| format!("failed replacing {}", path.display()))?;
+        // The rename itself is only durable once the directory entry is on disk.
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -257,12 +278,25 @@ impl DaemonConfig {
         Ok(cfg)
     }
 
-    /// Port of the device-only listener behind Tailscale Serve, or `None` when
-    /// `port + 1` would overflow and nothing was configured.
+    /// Port of the device-only listener behind Tailscale Serve. Always distinct
+    /// from `port`, so Serve never publishes the local listener (`/tui`,
+    /// `/api/local/*`): a configured `tailnetPort` is used unless it is unset,
+    /// zero, or collides with `port`; otherwise `port + 1` (or `port - 1` when
+    /// that overflows) is used. Zero is filtered out, so this is always `Some`.
     pub fn tailnet_port(&self) -> Option<u16> {
-        self.tailnet_port
-            .or_else(|| self.port.checked_add(1))
-            .filter(|p| *p != self.port)
+        match self.tailnet_port {
+            Some(tp) if tp != 0 && tp != self.port => Some(tp),
+            _ => self
+                .port
+                .checked_add(1)
+                .or_else(|| self.port.checked_sub(1)),
+        }
+    }
+
+    /// True when a `tailnetPort` is configured but unusable (collides with `port`
+    /// or is zero), so `tailnet_port()` uses the alternate port instead.
+    pub fn tailnet_port_collides(&self) -> bool {
+        matches!(self.tailnet_port, Some(tp) if tp == 0 || tp == self.port)
     }
 
     pub fn save(&self) -> Result<()> {
@@ -445,17 +479,55 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(cfg.tailnet_port(), Some(7892));
+        assert!(!cfg.tailnet_port_collides());
         // Unset stays out of the saved file.
         assert!(!serde_json::to_string(&cfg).unwrap().contains("tailnetPort"));
 
+        // An explicit, distinct port wins.
         cfg.tailnet_port = Some(9000);
         assert_eq!(cfg.tailnet_port(), Some(9000));
-        // Never the same port as the local listener.
+        assert!(!cfg.tailnet_port_collides());
+
+        // A configured port that collides with the local one falls back above it.
         cfg.tailnet_port = Some(7891);
-        assert_eq!(cfg.tailnet_port(), None);
+        assert_eq!(cfg.tailnet_port(), Some(7892));
+        assert!(cfg.tailnet_port_collides());
+
+        // Zero means "unset", not port 0.
+        cfg.tailnet_port = Some(0);
+        assert_eq!(cfg.tailnet_port(), Some(7892));
+        assert!(cfg.tailnet_port_collides());
+
+        // A local port at the top of the range falls back below it.
         cfg.tailnet_port = None;
         cfg.port = u16::MAX;
-        assert_eq!(cfg.tailnet_port(), None);
+        assert_eq!(cfg.tailnet_port(), Some(u16::MAX - 1));
+        assert!(!cfg.tailnet_port_collides());
+    }
+
+    /// A pre-existing world-readable config directory is tightened on write.
+    #[cfg(unix)]
+    #[test]
+    fn write_restricted_tightens_an_existing_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pi-mesh-tighten-test-{}", random_hex(8)));
+        let dir = root.join("pi-mesh");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let path = dir.join("config.json");
+        write_restricted(&path, "secret").unwrap();
+
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
