@@ -18,6 +18,11 @@ Prebuilt binaries are on the [releases page](https://github.com/wundervrc/pi--me
 
 The phone uses a compact chat view built for small screens. New messages auto-scroll to the latest and a **Jump to Bottom** button appears when you scroll back through history.
 
+- Drafts are saved per session as you type, so a half written prompt survives switching chats or closing the app.
+- Photos work in both directions. Incoming images show as inline thumbnails that open in a lightbox and you can attach photos from the camera or the gallery.
+- Any live or saved session can be renamed from the phone.
+- **Move to Saved** files a session under saved history, and a session the daemon spawned itself goes to sleep after 30 minutes without RPC traffic. Change the window with `rpc_idle_timeout_minutes` in `config.json`.
+
 ## What it does
 
 - Shows every Pi session in one list: live terminal sessions, sessions the daemon spawns itself and saved history from `~/.pi/agent/sessions/`.
@@ -53,6 +58,10 @@ Prerequisites on the host machine:
 
 ### 1. Build and install the daemon
 
+Prebuilt `pi-mesh-daemon` binaries for Linux x64, macOS Universal (Apple Silicon and Intel) and Windows x64 are on [GitHub Releases](https://github.com/wundervrc/pi--mesh/releases). Download the one for your platform and put it on your `PATH`.
+
+To build from source instead:
+
 ```sh
 cargo build --release -p pi-mesh-daemon
 install -m 755 target/release/pi-mesh-daemon ~/.local/bin/
@@ -70,7 +79,13 @@ It creates the config, installs and starts the user boot service, checks Tailsca
 
 ### 3. Install the Pi extension
 
-Install straight from GitHub, no local clone needed:
+Install the published package from [npm](https://www.npmjs.com/package/pi-mesh-bridge):
+
+```sh
+pi install npm:pi-mesh-bridge
+```
+
+You can also install straight from GitHub, no local clone or npm needed:
 
 ```sh
 pi install git:github.com/wundervrc/pi--mesh
